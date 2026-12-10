@@ -1,0 +1,210 @@
+import XCTest
+@testable import DuckShotCore
+
+final class DuckShotCoreTests: XCTestCase {
+
+    // MARK: - AimProcessor Tests
+
+    func testAimProcessorCalibratesToCenter() {
+        var processor = AimProcessor(settings: .default)
+        let sample = MotionSample(
+            timestamp: 1.0,
+            pitch: 0.3,
+            roll: 0.1,
+            yaw: -0.5,
+            rotationRate: .zero,
+            userAcceleration: .zero
+        )
+        let pt = processor.process(sample)
+        XCTAssertEqual(pt.x, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(pt.y, 0.5, accuracy: 0.0001)
+    }
+
+    func testAimProcessorFiltersSmallJitter() {
+        var processor = AimProcessor(
+            settings: AimSettings(sensitivity: 1.5, smoothing: 1.0, jitterDeadzone: 0.02)
+        )
+        let base = MotionSample(
+            timestamp: 1.0, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        _ = processor.process(base)
+
+        // Deadzone içindeki küçük titreme nişangâhı oynatmamalı.
+        let jitter = MotionSample(
+            timestamp: 1.016, pitch: 0.01, roll: 0, yaw: -0.015,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        let afterJitter = processor.process(jitter)
+        XCTAssertEqual(afterJitter.x, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(afterJitter.y, 0.5, accuracy: 0.0001)
+
+        // Deadzone dışındaki bilinçli bilek hareketi sağa ve yukarı taşımalı.
+        let intentional = MotionSample(
+            timestamp: 1.033, pitch: 0.15, roll: 0, yaw: -0.20,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        let moved = processor.process(intentional)
+        XCTAssertGreaterThan(moved.x, 0.55)
+        XCTAssertGreaterThan(moved.y, 0.55)
+    }
+
+    func testAimProcessorWrapsYawAcrossPiBoundary() {
+        let wrapped = AimProcessor.wrapAngle(3.10 - (-3.10))
+        XCTAssertEqual(wrapped, -0.0831853, accuracy: 0.001)
+    }
+
+    // MARK: - PinchFireDetector Tests
+
+    func testPinchFireDetectorTriggersOnSharpImpulseAndRespectsCooldown() {
+        var detector = PinchFireDetector(config: .default)
+
+        // Stabil başlangıç
+        let s0 = MotionSample(
+            timestamp: 10.0, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        XCTAssertNil(detector.process(s0))
+
+        // Parmak birleştirme darbesi (yüksek ivme darbesi, düşük bilek dönüşü)
+        let s1 = MotionSample(
+            timestamp: 10.016, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: Vector3(x: 0.4, y: 0.2, z: 0.1),
+            userAcceleration: Vector3(x: 0.55, y: 0.15, z: 0.20)
+        )
+        let fire1 = detector.process(s1)
+        XCTAssertNotNil(fire1)
+        XCTAssertEqual(fire1?.source, .pinchGesture)
+
+        // Cooldown içinde ikinci darbe tetiklenmemeli
+        let s2 = MotionSample(
+            timestamp: 10.10, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: Vector3(x: 0.2, y: 0.1, z: 0.1),
+            userAcceleration: Vector3(x: 0.80, y: 0.1, z: 0.1)
+        )
+        XCTAssertNil(detector.process(s2))
+    }
+
+    func testPinchFireDetectorRejectsFastWristSwing() {
+        var detector = PinchFireDetector(config: .default)
+        let s0 = MotionSample(
+            timestamp: 20.0, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        _ = detector.process(s0)
+
+        // Hızlı bilek savurması (yüksek gyro) ateş sayılmamalı
+        let swing = MotionSample(
+            timestamp: 20.016, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: Vector3(x: 4.5, y: 2.0, z: 1.0),
+            userAcceleration: Vector3(x: 0.65, y: 0.2, z: 0.1)
+        )
+        XCTAssertNil(detector.process(swing))
+    }
+
+    // MARK: - TelemetryTracker & PacketCodec Tests
+
+    func testTelemetryDropsOutOfOrderAndStalePackets() {
+        var tracker = TelemetryTracker(maxPacketAgeSeconds: 0.25)
+
+        let p1 = WatchPacket(
+            kind: .motion, sequence: 10, sentTimestamp: 100.00,
+            sensorFrequencyHz: 60.0, aimPoint: .center, gyro: Vector3(x: 0.1, y: 0.2, z: 0.3)
+        )
+        XCTAssertTrue(tracker.recordIncomingPacket(p1, receivedAt: 100.03))
+
+        // Eski sıra numaralı paket düşürülmeli
+        let outOfOrder = WatchPacket(
+            kind: .motion, sequence: 9, sentTimestamp: 100.01,
+            sensorFrequencyHz: 60.0, aimPoint: .center
+        )
+        XCTAssertFalse(tracker.recordIncomingPacket(outOfOrder, receivedAt: 100.04))
+
+        // 400 ms gecikmiş eski paket düşürülmeli
+        let stale = WatchPacket(
+            kind: .motion, sequence: 11, sentTimestamp: 100.00,
+            sensorFrequencyHz: 60.0, aimPoint: .center
+        )
+        XCTAssertFalse(tracker.recordIncomingPacket(stale, receivedAt: 100.40))
+        XCTAssertEqual(tracker.snapshot.droppedStalePackets, 2)
+
+        tracker.recordRoundTripLatency(rttSeconds: 0.044)
+        XCTAssertEqual(tracker.snapshot.latencyMs, 22.0, accuracy: 0.01)
+
+        tracker.markFalseFire()
+        XCTAssertEqual(tracker.snapshot.falseFireCount, 1)
+    }
+
+    func testPacketCodecRoundTrip() throws {
+        let original = WatchPacket(
+            kind: .fire,
+            sequence: 42,
+            sentTimestamp: 12345.678,
+            sensorFrequencyHz: 59.8,
+            aimPoint: NormalizedPoint(x: 0.33, y: 0.77),
+            gyro: Vector3(x: 0.5, y: -0.4, z: 0.1),
+            fireEvent: FireEvent(source: .pinchGesture, timestamp: 12345.678, impulseStrength: 0.62)
+        )
+        let data = try PacketCodec.encode(original)
+        let decoded = try PacketCodec.decodePacket(from: data)
+        XCTAssertEqual(original, decoded)
+    }
+
+    // MARK: - GameEngine Tests
+
+    func testGameEngineHitMakesDuckFallAndAwardsPoints() {
+        var engine = GameEngine()
+        let duck = DuckEntity(
+            position: NormalizedPoint(x: 0.5, y: 0.6),
+            velocityX: 0.2,
+            velocityY: 0.0,
+            hitRadius: 0.08,
+            points: 100
+        )
+        engine.addDuck(duck)
+
+        let outcome = engine.fire(at: NormalizedPoint(x: 0.52, y: 0.61))
+        if case .hit(let id, let pts, _) = outcome {
+            XCTAssertEqual(id, duck.id)
+            XCTAssertEqual(pts, 100)
+        } else {
+            XCTFail("İsabet bekleniyordu")
+        }
+
+        XCTAssertEqual(engine.score, 100)
+        XCTAssertEqual(engine.hits, 1)
+        XCTAssertEqual(engine.ducks.first?.state, .falling)
+
+        // Düşme fiziği ilerledikçe ördek aşağı düşüp sahneden çıkmalı
+        for _ in 0..<40 {
+            engine.update(deltaTime: 0.05)
+        }
+        XCTAssertFalse(engine.ducks.contains(where: { $0.id == duck.id }))
+    }
+
+    func testGameEngineMissTriggersOriginalMascotTaunt() {
+        var engine = GameEngine()
+        let duck = DuckEntity(
+            position: NormalizedPoint(x: 0.2, y: 0.7),
+            velocityX: 0.1,
+            velocityY: 0.0
+        )
+        engine.addDuck(duck)
+
+        let outcome = engine.fire(at: NormalizedPoint(x: 0.85, y: 0.85))
+        if case .miss(_, let message) = outcome {
+            XCTAssertFalse(message.isEmpty)
+        } else {
+            XCTFail("Iskalama bekleniyordu")
+        }
+
+        XCTAssertEqual(engine.misses, 1)
+        XCTAssertTrue(engine.mascotTaunt.isVisible)
+
+        // Süre dolunca maskot gizlenmeli
+        for _ in 0..<40 {
+            engine.update(deltaTime: 0.05)
+        }
+        XCTAssertFalse(engine.mascotTaunt.isVisible)
+    }
+}

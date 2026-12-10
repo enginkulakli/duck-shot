@@ -1,0 +1,59 @@
+name: DuckShot
+options:
+  bundleIdPrefix: com.enginkulakli
+  deploymentTarget:
+    iOS: "17.0"
+    watchOS: "10.0"
+  xcodeVersion: "15.0"
+
+packages:
+  DuckShotCore:
+    path: Packages/DuckShotCore
+
+targets:
+  DuckShot:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources/DuckShotApp
+        excludes:
+          - Info.plist
+    info:
+      path: Sources/DuckShotApp/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.enginkulakli.duckshot
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        INFOPLIST_FILE: Sources/DuckShotApp/Info.plist
+    dependencies:
+      - package: DuckShotCore
+      - target: DuckShotWatch
+        embed: true
+
+  DuckShotWatch:
+    type: application
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources:
+      - path: Sources/DuckShotWatchApp
+        excludes:
+          - Info.plist
+    info:
+      path: Sources/DuckShotWatchApp/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.enginkulakli.duckshot.watchkitapp
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "4"
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
+        INFOPLIST_FILE: Sources/DuckShotWatchApp/Info.plist
+    dependencies:
+      - package: DuckShotCore
