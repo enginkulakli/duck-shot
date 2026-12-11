@@ -75,24 +75,24 @@ final class MotionController: ObservableObject {
             case .sensitive:
                 return .init(
                     impulseThresholdG: 0.042,
-                    jerkThresholdG: 0.026,
-                    maxGyroMagnitudeRadPerSec: 3.0,
-                    minImpulseToGyroRatio: 0.032,
-                    cooldownSeconds: 0.22,
-                    baselineAlpha: 0.08,
-                    hapticBlankingSeconds: 0.14
+                    jerkThresholdG: 0.025,
+                    maxGyroMagnitudeRadPerSec: 3.1,
+                    minImpulseToGyroRatio: 0.030,
+                    cooldownSeconds: 0.14,
+                    baselineAlpha: 0.09,
+                    hapticBlankingSeconds: 0.070
                 )
             case .medium:
                 return .default
             case .firm:
                 return .init(
-                    impulseThresholdG: 0.095,
-                    jerkThresholdG: 0.060,
-                    maxGyroMagnitudeRadPerSec: 2.3,
-                    minImpulseToGyroRatio: 0.052,
-                    cooldownSeconds: 0.26,
-                    baselineAlpha: 0.08,
-                    hapticBlankingSeconds: 0.14
+                    impulseThresholdG: 0.090,
+                    jerkThresholdG: 0.055,
+                    maxGyroMagnitudeRadPerSec: 2.4,
+                    minImpulseToGyroRatio: 0.048,
+                    cooldownSeconds: 0.17,
+                    baselineAlpha: 0.09,
+                    hapticBlankingSeconds: 0.080
                 )
             case .calibrated:
                 return .default
@@ -126,6 +126,7 @@ final class MotionController: ObservableObject {
     private var activeRecordingLabel: SensorRecordingLabel = .gameplay
     private var activeTrialIndex: Int = 0
     private var rawSensorsActive: Bool = false
+    private var isScreenDimmed: Bool = false
     private var smoothedProcessingMs: Double = 0
     private var uiThrottleCounter = 0
     private var normalPhaseTimer: Timer?
@@ -139,9 +140,13 @@ final class MotionController: ObservableObject {
 
         // Kalıcı saklanan kalibrasyon profilini başlangıçta yükle ve uygula.
         if let savedProfile = Self.loadSavedCalibrationProfile() {
+            var cfg = savedProfile.recommendedConfig
+            // Eski v0.3 profili kaydedilmişse bile v0.4 hızlı ateşleme sürelerini uygula.
+            cfg.cooldownSeconds = min(cfg.cooldownSeconds, 0.16)
+            cfg.hapticBlankingSeconds = min(cfg.hapticBlankingSeconds, 0.08)
             self.activeCalibrationProfile = savedProfile
             self.pinchThresholdLevel = .calibrated
-            self.pinchDetector.config = savedProfile.recommendedConfig
+            self.pinchDetector.config = cfg
         }
 
         self.sender.onSettingsReceived = { [weak self] newSettings in
@@ -149,10 +154,40 @@ final class MotionController: ObservableObject {
                 self?.aimProcessor.settings = newSettings
             }
         }
+
+        self.sender.onRemoteCalibrateRequested = { [weak self] in
+            self?.calibrate()
+        }
     }
 
     deinit {
         normalPhaseTimer?.invalidate()
+    }
+
+    /// Always On (kararmış ekran) durumunda Watch UI güncellemelerini askıya alır,
+    /// ancak sistem izin verdiği sürece sensör ve WatchConnectivity akışını sürdürür.
+    func updateScreenDimmed(_ dimmed: Bool) {
+        motionQueue.addOperation { [weak self] in
+            self?.isScreenDimmed = dimmed
+        }
+        if !dimmed {
+            sender.ensureConnected()
+            if !isRunning {
+                start()
+            }
+        }
+    }
+
+    /// watchOS uygulama yaşam döngüsü geçişlerini (resmi Apple kurallarına uygun şekilde) yönetir.
+    func handleLifecycleActive() {
+        sender.ensureConnected()
+        if !isRunning {
+            start()
+        }
+    }
+
+    func handleLifecycleBackground() {
+        stop()
     }
 
     /// Seçilen örnekleme hızıyla (60 Hz / 100 Hz) CoreMotion başlatır.
@@ -589,9 +624,10 @@ final class MotionController: ObservableObject {
             processingMs: smoothedProcessingMs
         )
 
-        // 3) Watch UI'yi düşük sıklıkta (~6 Hz) güncelleyerek CPU/pil tasarrufu sağla.
+        // 3) Watch UI'yi düşük sıklıkta (~5 Hz) güncelle; Always On kararmış ekranda UI'yi atla.
+        guard !isScreenDimmed else { return }
         uiThrottleCounter += 1
-        let throttleStride = max(10, samplingRate.rawValue / 6)
+        let throttleStride = max(12, samplingRate.rawValue / 5)
         if uiThrottleCounter >= throttleStride {
             uiThrottleCounter = 0
             let sampleCount = recorder.records.count

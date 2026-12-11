@@ -461,11 +461,11 @@ public struct PinchCalibrationSession: Sendable {
         let recommended = PinchFireDetector.Configuration(
             impulseThresholdG: clampedImpulse,
             jerkThresholdG: clampedJerk,
-            maxGyroMagnitudeRadPerSec: 2.7,
-            minImpulseToGyroRatio: 0.040,
-            cooldownSeconds: 0.22,
-            baselineAlpha: 0.08,
-            hapticBlankingSeconds: 0.14
+            maxGyroMagnitudeRadPerSec: 2.8,
+            minImpulseToGyroRatio: 0.038,
+            cooldownSeconds: 0.15,
+            baselineAlpha: 0.09,
+            hapticBlankingSeconds: 0.075
         )
 
         return PinchCalibrationProfile(

@@ -208,12 +208,47 @@ WatchConnectivity (`sendMessageData`) kurulum gerektirmediği ve Apple Watch <->
 
 ---
 
+## v0.4.0 – Oyun Deneyimi ve Performans
+
+### 1. Silah Tutuşu Hissinde Doğal Nişangâh & Hafif Hedef Yardımı
+- **Yerçekimi-Hizalı Namlu Işını (`AimProcessor`)**: Kalibrasyon anında saatin önkol doğrultusu dünya yatay düzlemine kilitlenir. Apple Watch ister düz ister 90° tam tabanca tutuşu gibi dik tutulsun, sağa/sola hareket tam yatay, yukarı/aşağı hareket tam dikey gider; bileğin kendi ekseninde bükülmesi (roll) nişangâhı kaydırmaz.
+- **Ayrı Yatay ve Dikey Hassasiyet + İnce Nişan Eğrisi**: `Kontrol Ayarları` ekranından yatay ve dikey hassasiyet bağımsız ayarlanabilir; `precisionCurve` (varsayılan `1.25`) küçük hareketlerde hassas nişan sağlarken hıza duyarlı adaptif filtre hızlı savurmalarda nişangâhın geride kalmasını önler.
+- **Uzaktan Merkezleme & Hafif Hedef Yardımı**: iPhone üst çubuğundaki **Merkezle** düğmesi Watch'ta anında kalibrasyon tetikler. Açılıp kapatılabilen **Hedef Yardımı (Aim Assist)** uçan ördeklere yaklaştığında nazik çekim ve yeşil hedef kilidi geri bildirimi sunar.
+
+### 2. Hızlı Ateşleme (4–5 Atış/sn Hedefi)
+- **v0.3.0'da ardışık hareketlerin kaçırılma kök nedenleri**:
+  1. `220 ms` cooldown + `140 ms` titreşim bastırma + katı `%55` re-arm birleşimi 200 ms aralıklı (5 Hz) seri vuruşları engelliyordu.
+  2. Bastırma ve darbe anlarında `baselineAccel`'in yukarı sürüklenmesi, 3.–4. seri vuruşun `highPassMagnitude` değerini küçültüyordu.
+- **v0.4.0 çözümü (`PinchFireDetector`)**:
+  - `cooldownSeconds`: **150 ms**, mutlak titreşim bastırma (`hapticBlankingSeconds`): **75 ms** + ardından **45 ms yankı koruması** (eşik x1.35).
+  - Bastırma sırasında `baselineAccel` dondurulur, darbe anında yalnızca %8 ağırlıkla güncellenir -> saniyede 5 seri vuruşta taban çizgisi sürüklenmez; re-arm eşiği `%72` olarak hızlandırıldı.
+
+### 3. Apple Watch Ekran Kararması, `WKExtendedRuntimeSession` ve Bağlantı Sürekliliği
+- **Yapılan iyileştirmeler**:
+  - `WatchContentView.onDisappear` içindeki hatalı `controller.stop()` çağrısı kaldırıldı; yaşam döngüsü uygulama düzeyinde `@Environment(\.scenePhase)` ve `@Environment(\.isLuminanceReduced)` ile yönetilir.
+  - Ekran karardığında (Always On / `.inactive`) Watch UI sadeleştirilip güncelleme yükü düşürülür, ancak sensör ve bağlantı akışı watchOS izin verdiği sürece kesilmez.
+  - `WatchSessionSender` içine **0.75 sn in-flight zaman aşımı** eklendi (ekran kararması veya anlık Bluetooth kopmasında hareket kanalının takılı kalmasını önler); uyanınca `ensureConnected()` ile bağlantı anında tazelenir.
+  - iPhone'da `UIApplication.shared.isIdleTimerDisabled = true` ile oyun ekranının kararması engellendi.
+- **watchOS Teknik ve Politika Sınırları (Şeffaf Rapor)**:
+  - **Programatik ekran açık tutma yok:** watchOS'ta `isIdleTimerDisabled` benzeri bir API bulunmaz; sistem ekran kararmasını ve "Saate Dön" (Return to Clock) süresini kullanıcı ayarlarına göre zorunlu uygular (`WKApplication.isFrontmostTimeoutExtended` watchOS 7'den beri etkisizdir).
+  - **`WKExtendedRuntimeSession` sınırları:** Yalnızca `self-care` (10 dk), `mindfulness` (1 saat), `physical-therapy` (1 saat) ve `alarm` (30 dk) türlerine izin verir ve amortize CPU sınırı uygular (`exceededResourceLimits`). Apple, oyunların sahte `HKWorkoutSession` veya amacına aykırı `WKExtendedRuntimeSession` kullanmasını yasakladığı için bu projede **amacına aykırı arka plan modu eklenmemiştir**.
+  - **Önerilen resmi Apple Watch ayarı:** Kesintisiz uzun oyun seansları için saatte *Ayarlar -> Ekran ve Parlaklık -> Uyanma Süresi -> 70 Saniye* ve *Ayarlar -> Genel -> Saate Dön -> Duck Shot Watch -> Özel -> 1 Saat* seçilmesi önerilir.
+
+### 4. Özgün Çizgi Film Görselleri ve 60 FPS Performans Mimarisi
+- **Ön Yüklenen Çizgi Film Dokuları (`CartoonAssetFactory`)**: Gradyan gökyüzü, ışıltılı güneş, 2 stil kabarık bulut, dağ/tepe manzarası, meşe ve çam ağaçları, kır çiçekli çimenlik, 3 tür özgün çizgi film ördeği (4 karelik akıcı kanat çırpma + şaşkın vurulma karesi), fularlı/şapkalı geliştirilmiş **Kıkırdayan Tilki** maskotu ve taktik nişangâh başlangıçta tek seferde `SKTexture` olarak üretilir (`SKShapeNode` CPU tessellation kaldırıldı).
+- **Nesne Havuzları & Sıfır Tahsis (`GameScene`)**: Tüy parçacıkları, yıldız vurulma parıltısı, ıskalama halkaları ve puan etiketleri önceden oluşturulmuş havuzlardan yeniden kullanılır.
+- **41 Baytlık İkili Hareket Paketi (`PacketCodec`)**: Yüksek frekanslı hareket paketleri ~220 bayt JSON yerine **41 bayt sabit ikili formatta** iletilir (~%80 daha az bant genişliği ve sıfır JSON tahsisi).
+- **Modern Düşük-Yük HUD (`ContentView`)**: SpriteKit üstündeki ağır canlı bulanıklaştırma (`.ultraThinMaterial`) yerine yüksek kontrastlı hafif kapsüller ve `preferredFramesPerSecond: 60` eklendi.
+
+---
+
 ## Doğrulama Durumu (Şeffaf Rapor)
 
 - **Linux (Swift 6.4.3) üzerinde doğrulananlar:**
-  - `DuckShotCore` paketi derlendi ve **18/18 birim testi** (kuaterniyon/roll eksen ayrıştırma, çok örnekli parmak darbesi, titreşim bastırma + hızlı ardışık ateşleme, otomatik 20x kalibrasyon + algılanamayan deneme kaydı dahil) başarıyla geçti.
-  - Tüm iOS ve watchOS Swift dosyaları `swiftc -parse` sözdizimi kontrolünden 0 hatayla geçti.
-  - `Info.plist` dosyaları, `project.pbxproj` ve `project.yml` sürüm numaraları (`0.3.0` / build `3`) doğrulandı.
+  - `DuckShotCore` paketi derlendi ve **22/22 birim testi** (90° silah tutuşu kuaterniyon namlu ışını, ayrı yatay/dikey hassasiyet + ince nişan eğrisi, hafif hedef yardımı, titreşim bastırmalı 5 atış/sn seri parmak algılama, 41 baytlık ikili paket ve otomatik 20x kalibrasyon dahil) başarıyla geçti.
+  - Tüm iOS ve watchOS Swift dosyaları (`CartoonAssetFactory.swift` dahil) `swiftc -parse` sözdizimi kontrolünden 0 hatayla geçti.
+  - `Info.plist` dosyaları, `project.pbxproj` ve `project.yml` sürüm numaraları (`0.4.0` / build `4`) doğrulandı.
 - **Henüz doğrulanmayanlar (macOS + Xcode + gerçek cihazlar gerektirir):**
   - `xcodebuild` ile iOS 17 / watchOS 10 tam derlemesi.
-  - iPhone 15 Pro + Apple Watch Series 8 üzerinde canlı FPS artışı, çapraz kaymasız nişangâh hissi, otomatik 20x kalibrasyon deneyimi ve Taptic Engine titreşiminin gerçek bilekte tekrar tetikleme yapmadığının doğrulanması.
+  - iPhone 15 Pro üzerinde kararlı 60 FPS ölçümü ve yeni çizgi film görsellerinin/animasyonlarının ekrandaki görsel doğrulaması.
+  - Apple Watch Series 8 üzerinde gerçek 4–5 atış/sn parmak birleştirme testi, silah tutuşu nişangâh hissi ve Always On ekran kararması sırasındaki bağlantı sürekliliği.
