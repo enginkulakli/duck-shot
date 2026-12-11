@@ -27,6 +27,7 @@ public enum SensorRecordingLabel: String, Codable, Equatable, Sendable {
     case idle = "idle"
     case normalWristMovement = "normal_wrist"
     case pinchCalibration = "pinch_calibration"
+    case pinchCalibrationMissed = "pinch_calibration_missed"
     case gameplay = "gameplay"
     case manualFire = "manual_fire"
 }
@@ -198,6 +199,8 @@ public struct PinchCalibrationProfile: Codable, Equatable, Sendable {
     public var pinchP25JerkG: Double
     public var separationRatio: Double
     public var completedPinchTrials: Int
+    public var autoDetectedCount: Int
+    public var missedCount: Int
     public var recommendedConfig: PinchFireDetector.Configuration
     public var summaryTR: String
 
@@ -209,6 +212,8 @@ public struct PinchCalibrationProfile: Codable, Equatable, Sendable {
         pinchP25JerkG: Double,
         separationRatio: Double,
         completedPinchTrials: Int,
+        autoDetectedCount: Int = 0,
+        missedCount: Int = 0,
         recommendedConfig: PinchFireDetector.Configuration,
         summaryTR: String
     ) {
@@ -219,13 +224,26 @@ public struct PinchCalibrationProfile: Codable, Equatable, Sendable {
         self.pinchP25JerkG = pinchP25JerkG
         self.separationRatio = separationRatio
         self.completedPinchTrials = completedPinchTrials
+        self.autoDetectedCount = autoDetectedCount
+        self.missedCount = missedCount
         self.recommendedConfig = recommendedConfig
         self.summaryTR = summaryTR
     }
 }
 
+/// Otomatik kalibrasyon adımında üretilen durum geçiş olayı.
+public enum AutomaticCalibrationEvent: Equatable, Sendable {
+    case none
+    /// Parmak darbesi otomatik algılandı ve deneme kaydedildi.
+    case trialAutoDetected(completed: Int, target: Int, peakImpulseG: Double)
+    /// Deneme süresi içinde belirgin darbe algılanamadı; penceredeki tepe sinyal yine de kaydedildi.
+    case trialRecordedAsMissed(completed: Int, target: Int, peakImpulseG: Double)
+    /// 20 tekrar tamamlandı ve profil üretildi.
+    case completed(PinchCalibrationProfile)
+}
+
 /// Kullanıcının önce normal bilek hareketi, ardından 20 kez parmak birleştirme yaparak
-/// karşılaştırmalı veri topladığı ve kişiselleştirilmiş eşik hesapladığı kalibrasyon oturumu.
+/// elle düğmeye basmadan otomatik veri topladığı ve kişiselleştirilmiş eşik hesapladığı kalibrasyon oturumu.
 public struct PinchCalibrationSession: Sendable {
     public enum Phase: Equatable, Sendable {
         case idle
@@ -244,9 +262,18 @@ public struct PinchCalibrationSession: Sendable {
     /// Her bir parmak birleştirme denemesinde yakalanan tepe darbe ve jerk değerleri.
     public private(set) var pinchTrialPeakImpulses: [Double] = []
     public private(set) var pinchTrialPeakJerks: [Double] = []
+    public private(set) var autoDetectedTrials: Int = 0
+    public private(set) var missedTrials: Int = 0
+
+    /// Otomatik algılama penceresi ayarları.
+    public var trialTimeoutSeconds: Double = 2.6
+    public var interTrialRestSeconds: Double = 0.70
 
     private var currentTrialPeakImpulse: Double = 0
     private var currentTrialPeakJerk: Double = 0
+    private var trialWindowStartTimestamp: Double?
+    private var restUntilTimestamp: Double = -.greatestFiniteMagnitude
+    private var baselineNormalP95Impulse: Double = 0.025
 
     public init(targetPinchTrials: Int = 20) {
         self.targetPinchTrials = max(1, targetPinchTrials)
@@ -257,17 +284,31 @@ public struct PinchCalibrationSession: Sendable {
         normalJerkSamples.removeAll()
         pinchTrialPeakImpulses.removeAll()
         pinchTrialPeakJerks.removeAll()
+        autoDetectedTrials = 0
+        missedTrials = 0
         currentTrialPeakImpulse = 0
         currentTrialPeakJerk = 0
+        trialWindowStartTimestamp = nil
+        restUntilTimestamp = -.greatestFiniteMagnitude
         phase = .recordingNormalWrist
     }
 
-    public mutating func beginPinchTrialsPhase() {
+    public mutating func beginPinchTrialsPhase(at timestamp: Double = 0) {
         pinchTrialPeakImpulses.removeAll()
         pinchTrialPeakJerks.removeAll()
+        autoDetectedTrials = 0
+        missedTrials = 0
         currentTrialPeakImpulse = 0
         currentTrialPeakJerk = 0
+        baselineNormalP95Impulse = max(0.015, Self.percentile(normalImpulseSamples, p: 0.95))
+        trialWindowStartTimestamp = timestamp > 0 ? timestamp : nil
+        restUntilTimestamp = timestamp > 0 ? (timestamp + 0.35) : -.greatestFiniteMagnitude
         phase = .recordingPinchTrials(completed: 0, target: targetPinchTrials)
+    }
+
+    /// Otomatik algılama için düşük ön-eşik (algılanamayan hafif darbeleri de yakalamaya çalışır).
+    public var automaticDetectionThresholdG: Double {
+        min(max(baselineNormalP95Impulse * 1.25, 0.032), 0.12)
     }
 
     /// Her sensör örneğinde çağrılır; aktif aşamaya göre tepe değerleri toplar.
@@ -288,9 +329,67 @@ public struct PinchCalibrationSession: Sendable {
         }
     }
 
-    /// Kullanıcı bir parmak birleştirme denemesini tamamladığını onayladığında çağrılır (1..20).
+    /// Otomatik 20-tekrarlı kalibrasyon akışı:
+    /// - Elle düğmeye basmadan parmak darbesini algılar ve kaydeder.
+    /// - `trialTimeoutSeconds` içinde algılanamazsa penceredeki en yüksek tepe değerle yine kaydeder.
+    /// - 20. tekrar tamamlandığında kalibrasyonu otomatik bitirir.
+    public mutating func processAutomaticSample(
+        metrics: PinchFireDetector.SampleMetrics,
+        at timestamp: Double
+    ) -> AutomaticCalibrationEvent {
+        switch phase {
+        case .recordingNormalWrist:
+            ingest(metrics: metrics)
+            return .none
+
+        case .recordingPinchTrials(let completed, let target):
+            if trialWindowStartTimestamp == nil {
+                trialWindowStartTimestamp = timestamp
+            }
+            // Denemeler arası kısa dinlenme (yönlendirme/onay titreşimi sönümlensin).
+            if timestamp < restUntilTimestamp {
+                return .none
+            }
+
+            ingest(metrics: metrics)
+
+            let autoThreshold = automaticDetectionThresholdG
+            let gyroAllowed = metrics.gyroMagnitudeRadPerSec <= 2.9
+            let detected = gyroAllowed
+                && metrics.highPassMagnitudeG >= autoThreshold
+                && metrics.jerkG >= (autoThreshold * 0.50)
+
+            if detected {
+                let peak = currentTrialPeakImpulse
+                autoDetectedTrials += 1
+                let nextPhase = commitCurrentPinchTrial(at: timestamp)
+                if case .completed(let profile) = nextPhase {
+                    return .completed(profile)
+                }
+                return .trialAutoDetected(completed: completed + 1, target: target, peakImpulseG: peak)
+            }
+
+            // Süre dolduysa algılanamayan hareketi de pencere tepe değeriyle kaydet.
+            if let start = trialWindowStartTimestamp, (timestamp - start) >= trialTimeoutSeconds {
+                let peak = currentTrialPeakImpulse
+                missedTrials += 1
+                let nextPhase = commitCurrentPinchTrial(at: timestamp)
+                if case .completed(let profile) = nextPhase {
+                    return .completed(profile)
+                }
+                return .trialRecordedAsMissed(completed: completed + 1, target: target, peakImpulseG: peak)
+            }
+
+            return .none
+
+        case .idle, .completed:
+            return .none
+        }
+    }
+
+    /// Bir parmak birleştirme denemesini tamamlar (otomatik veya test amaçlı manuel çağrı).
     @discardableResult
-    public mutating func commitCurrentPinchTrial() -> Phase {
+    public mutating func commitCurrentPinchTrial(at timestamp: Double = 0) -> Phase {
         guard case .recordingPinchTrials(let completed, let target) = phase else {
             return phase
         }
@@ -305,6 +404,10 @@ public struct PinchCalibrationSession: Sendable {
             let profile = computeProfile()
             phase = .completed(profile)
         } else {
+            if timestamp > 0 {
+                restUntilTimestamp = timestamp + interTrialRestSeconds
+                trialWindowStartTimestamp = restUntilTimestamp
+            }
             phase = .recordingPinchTrials(completed: nextCompleted, target: target)
         }
         return phase
@@ -313,9 +416,17 @@ public struct PinchCalibrationSession: Sendable {
     public func computeProfile() -> PinchCalibrationProfile {
         let normalP95Impulse = Self.percentile(normalImpulseSamples, p: 0.95)
         let normalP95Jerk = Self.percentile(normalJerkSamples, p: 0.95)
-        let pinchMedianImpulse = Self.percentile(pinchTrialPeakImpulses, p: 0.50)
-        let pinchP25Impulse = Self.percentile(pinchTrialPeakImpulses, p: 0.25)
-        let pinchP25Jerk = Self.percentile(pinchTrialPeakJerks, p: 0.25)
+
+        // Kişiselleştirilmiş eşik hesabında yalnızca sıfırdan büyük gerçek darbe örneklerini
+        // (mümkünse) kullan; algılanamayan 0'a yakın denemeler medyanı yapay düşürmesin.
+        let nonZeroImpulses = pinchTrialPeakImpulses.filter { $0 > 0.01 }
+        let usableImpulses = nonZeroImpulses.count >= 5 ? nonZeroImpulses : pinchTrialPeakImpulses
+        let nonZeroJerks = pinchTrialPeakJerks.filter { $0 > 0.005 }
+        let usableJerks = nonZeroJerks.count >= 5 ? nonZeroJerks : pinchTrialPeakJerks
+
+        let pinchMedianImpulse = Self.percentile(usableImpulses, p: 0.50)
+        let pinchP25Impulse = Self.percentile(usableImpulses, p: 0.25)
+        let pinchP25Jerk = Self.percentile(usableJerks, p: 0.25)
 
         let denominator = max(normalP95Impulse, 0.01)
         let separation = pinchP25Impulse / denominator
@@ -323,24 +434,24 @@ public struct PinchCalibrationSession: Sendable {
         // Önerilen eşik: Normal bilek gürültüsünün üstü ile parmak P25 değerinin orta noktası.
         let suggestedImpulse: Double
         if pinchP25Impulse > normalP95Impulse {
-            suggestedImpulse = normalP95Impulse + (pinchP25Impulse - normalP95Impulse) * 0.45
+            suggestedImpulse = normalP95Impulse + (pinchP25Impulse - normalP95Impulse) * 0.40
         } else {
-            suggestedImpulse = max(0.045, pinchMedianImpulse * 0.72)
+            suggestedImpulse = max(0.038, pinchMedianImpulse * 0.68)
         }
 
         let suggestedJerk: Double
         if pinchP25Jerk > normalP95Jerk {
-            suggestedJerk = normalP95Jerk + (pinchP25Jerk - normalP95Jerk) * 0.45
+            suggestedJerk = normalP95Jerk + (pinchP25Jerk - normalP95Jerk) * 0.40
         } else {
-            suggestedJerk = max(0.028, suggestedImpulse * 0.60)
+            suggestedJerk = max(0.024, suggestedImpulse * 0.58)
         }
 
-        let clampedImpulse = min(max(suggestedImpulse, 0.035), 0.35)
-        let clampedJerk = min(max(suggestedJerk, 0.020), 0.25)
+        let clampedImpulse = min(max(suggestedImpulse, 0.032), 0.30)
+        let clampedJerk = min(max(suggestedJerk, 0.018), 0.22)
 
         let summary: String
         if separation >= 1.6 {
-            summary = "Güçlü ayrım (\(String(format: "%.2fx", separation))). Parmak ateşi güvenle kullanılabilir."
+            summary = "Güçlü ayrım (\(String(format: "%.2fx", separation))). Kişiselleştirilmiş parmak ateşi hazır."
         } else if separation >= 1.15 {
             summary = "Orta ayrım (\(String(format: "%.2fx", separation))). Kişiselleştirilmiş eşik uygulandı; yanlış ateşleme izlenmeli."
         } else {
@@ -350,10 +461,11 @@ public struct PinchCalibrationSession: Sendable {
         let recommended = PinchFireDetector.Configuration(
             impulseThresholdG: clampedImpulse,
             jerkThresholdG: clampedJerk,
-            maxGyroMagnitudeRadPerSec: 2.6,
-            minImpulseToGyroRatio: 0.045,
-            cooldownSeconds: 0.30,
-            baselineAlpha: 0.08
+            maxGyroMagnitudeRadPerSec: 2.7,
+            minImpulseToGyroRatio: 0.040,
+            cooldownSeconds: 0.22,
+            baselineAlpha: 0.08,
+            hapticBlankingSeconds: 0.14
         )
 
         return PinchCalibrationProfile(
@@ -364,6 +476,8 @@ public struct PinchCalibrationSession: Sendable {
             pinchP25JerkG: pinchP25Jerk,
             separationRatio: separation,
             completedPinchTrials: pinchTrialPeakImpulses.count,
+            autoDetectedCount: autoDetectedTrials,
+            missedCount: missedTrials,
             recommendedConfig: recommended,
             summaryTR: summary
         )

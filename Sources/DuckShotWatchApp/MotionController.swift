@@ -3,13 +3,15 @@ import CoreMotion
 import WatchKit
 import DuckShotCore
 
-/// Apple Watch Series 8 üzerinde 60 Hz / 100 Hz CoreMotion sensör akışını yönetir,
-/// bilek hareketlerini nişangâha dönüştürür, sensör tabanlı parmak birleştirme
-/// (pinch) veya dokunarak ateş etmeyi işler, ham sensör CSV kaydı ve 20-tekrarlı
-/// karşılaştırmalı parmak kalibrasyonunu çalıştırır.
+/// Apple Watch Series 8 üzerinde 60 Hz / 100 Hz CoreMotion sensör akışını yönetir:
+/// - Göreli kuaterniyon ile çapraz kaymasız nişangâh kontrolü,
+/// - Tam otomatik 20-tekrarlı karşılaştırmalı parmak kalibrasyonu ve kalıcı profil saklama,
+/// - Açılıp kapatılabilir, sensör-bastırmalı ateş titreşimi,
+/// - Yalnızca kayıt/kalibrasyon sırasında açılan ham sensör akışıyla düşük CPU kullanımı.
 final class MotionController: ObservableObject {
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var sensorFrequencyHz: Double = 0
+    @Published private(set) var sensorProcessingMs: Double = 0
     @Published private(set) var latestAim: NormalizedPoint = .center
     @Published private(set) var lastFireLabel: String = "Henüz ateş edilmedi"
     @Published private(set) var isRecordingCSV: Bool = false
@@ -17,6 +19,9 @@ final class MotionController: ObservableObject {
     @Published private(set) var lastCSVTransferStatus: String = ""
     @Published private(set) var calibrationPhase: PinchCalibrationSession.Phase = .idle
     @Published private(set) var calibrationNormalSecondsLeft: Int = 0
+    @Published private(set) var calibrationGuidanceText: String = ""
+    @Published private(set) var calibrationAutoDetectedCount: Int = 0
+    @Published private(set) var calibrationMissedCount: Int = 0
     @Published private(set) var activeCalibrationProfile: PinchCalibrationProfile?
 
     @Published var samplingRate: SensorSamplingRate = .hz100 {
@@ -32,6 +37,13 @@ final class MotionController: ObservableObject {
             motionQueue.addOperation { [weak self] in
                 self?.pinchDetector.isEnabled = self?.pinchEnabled ?? true
             }
+        }
+    }
+
+    /// Her başarılı ateşlemede Apple Watch kısa ve belirgin titreşim versin mi?
+    @Published var hapticOnFireEnabled: Bool = true {
+        didSet {
+            UserDefaults.standard.set(hapticOnFireEnabled, forKey: Self.hapticEnabledStorageKey)
         }
     }
 
@@ -62,29 +74,34 @@ final class MotionController: ObservableObject {
             switch self {
             case .sensitive:
                 return .init(
-                    impulseThresholdG: 0.048,
-                    jerkThresholdG: 0.030,
+                    impulseThresholdG: 0.042,
+                    jerkThresholdG: 0.026,
                     maxGyroMagnitudeRadPerSec: 3.0,
-                    minImpulseToGyroRatio: 0.035,
-                    cooldownSeconds: 0.28,
-                    baselineAlpha: 0.08
+                    minImpulseToGyroRatio: 0.032,
+                    cooldownSeconds: 0.22,
+                    baselineAlpha: 0.08,
+                    hapticBlankingSeconds: 0.14
                 )
             case .medium:
                 return .default
             case .firm:
                 return .init(
-                    impulseThresholdG: 0.105,
-                    jerkThresholdG: 0.068,
-                    maxGyroMagnitudeRadPerSec: 2.2,
-                    minImpulseToGyroRatio: 0.055,
-                    cooldownSeconds: 0.34,
-                    baselineAlpha: 0.08
+                    impulseThresholdG: 0.095,
+                    jerkThresholdG: 0.060,
+                    maxGyroMagnitudeRadPerSec: 2.3,
+                    minImpulseToGyroRatio: 0.052,
+                    cooldownSeconds: 0.26,
+                    baselineAlpha: 0.08,
+                    hapticBlankingSeconds: 0.14
                 )
             case .calibrated:
                 return .default
             }
         }
     }
+
+    private static let calibrationProfileStorageKey = "com.duckshot.watch.calibrationProfile.v3"
+    private static let hapticEnabledStorageKey = "com.duckshot.watch.hapticOnFireEnabled"
 
     let sender: WatchSessionSender
 
@@ -108,11 +125,25 @@ final class MotionController: ObservableObject {
     private var latestRawGyroscope: Vector3 = .zero
     private var activeRecordingLabel: SensorRecordingLabel = .gameplay
     private var activeTrialIndex: Int = 0
+    private var rawSensorsActive: Bool = false
+    private var smoothedProcessingMs: Double = 0
     private var uiThrottleCounter = 0
     private var normalPhaseTimer: Timer?
 
     init(sender: WatchSessionSender = WatchSessionSender()) {
         self.sender = sender
+
+        if UserDefaults.standard.object(forKey: Self.hapticEnabledStorageKey) != nil {
+            self.hapticOnFireEnabled = UserDefaults.standard.bool(forKey: Self.hapticEnabledStorageKey)
+        }
+
+        // Kalıcı saklanan kalibrasyon profilini başlangıçta yükle ve uygula.
+        if let savedProfile = Self.loadSavedCalibrationProfile() {
+            self.activeCalibrationProfile = savedProfile
+            self.pinchThresholdLevel = .calibrated
+            self.pinchDetector.config = savedProfile.recommendedConfig
+        }
+
         self.sender.onSettingsReceived = { [weak self] newSettings in
             self?.motionQueue.addOperation {
                 self?.aimProcessor.settings = newSettings
@@ -132,7 +163,11 @@ final class MotionController: ObservableObject {
         frequencyMeter.reset()
         pinchDetector.reset()
         aimProcessor.resetCalibration()
-        beginMotionUpdates()
+        beginDeviceMotionUpdates()
+
+        if let saved = activeCalibrationProfile {
+            sender.sendCalibrationProfile(saved)
+        }
 
         DispatchQueue.main.async {
             self.isRunning = true
@@ -142,8 +177,7 @@ final class MotionController: ObservableObject {
     func stop() {
         normalPhaseTimer?.invalidate()
         motionManager.stopDeviceMotionUpdates()
-        motionManager.stopAccelerometerUpdates()
-        motionManager.stopGyroUpdates()
+        stopRawSensorsIfNeeded()
         DispatchQueue.main.async {
             self.isRunning = false
             self.sensorFrequencyHz = 0
@@ -152,16 +186,28 @@ final class MotionController: ObservableObject {
 
     private func restartMotionUpdates() {
         motionManager.stopDeviceMotionUpdates()
-        motionManager.stopAccelerometerUpdates()
-        motionManager.stopGyroUpdates()
+        let shouldKeepRaw = rawSensorsActive
+        stopRawSensorsIfNeeded()
         frequencyMeter.reset()
-        beginMotionUpdates()
+        beginDeviceMotionUpdates()
+        if shouldKeepRaw {
+            startRawSensorsIfNeeded()
+        }
     }
 
-    private func beginMotionUpdates() {
-        let interval = samplingRate.intervalSeconds
-        motionManager.deviceMotionUpdateInterval = interval
+    private func beginDeviceMotionUpdates() {
+        motionManager.deviceMotionUpdateInterval = samplingRate.intervalSeconds
+        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: motionQueue) { [weak self] motion, _ in
+            guard let self, let motion else { return }
+            self.handleDeviceMotion(motion)
+        }
+    }
 
+    /// Ham ivmeölçer ve jiroskop akışları yalnızca CSV kaydı veya kalibrasyon açıkken çalıştırılır
+    /// (normal oyunda CPU yükünü azaltır).
+    private func startRawSensorsIfNeeded() {
+        guard !rawSensorsActive else { return }
+        let interval = samplingRate.intervalSeconds
         if motionManager.isAccelerometerAvailable {
             motionManager.accelerometerUpdateInterval = interval
             motionManager.startAccelerometerUpdates(to: motionQueue) { [weak self] data, _ in
@@ -173,7 +219,6 @@ final class MotionController: ObservableObject {
                 )
             }
         }
-
         if motionManager.isGyroAvailable {
             motionManager.gyroUpdateInterval = interval
             motionManager.startGyroUpdates(to: motionQueue) { [weak self] data, _ in
@@ -185,16 +230,19 @@ final class MotionController: ObservableObject {
                 )
             }
         }
+        rawSensorsActive = true
+    }
 
-        motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: motionQueue) { [weak self] motion, _ in
-            guard let self, let motion else { return }
-            self.handleDeviceMotion(motion)
-        }
+    private func stopRawSensorsIfNeeded() {
+        guard rawSensorsActive else { return }
+        motionManager.stopAccelerometerUpdates()
+        motionManager.stopGyroUpdates()
+        rawSensorsActive = false
     }
 
     /// Mevcut bilek pozisyonunu ekranın merkezine (0.5, 0.5) kalibre eder.
     func calibrate() {
-        WKInterfaceDevice.current().play(.directionUp)
+        playHapticWithBlanking(.directionUp, blankSeconds: 0.14)
         motionQueue.addOperation { [weak self] in
             guard let self else { return }
             if let sample = self.lastSample {
@@ -210,20 +258,36 @@ final class MotionController: ObservableObject {
         }
     }
 
-    /// Saat ekranına dokunarak ateş etme (ve AssistiveTouch birincil odak eylemi).
+    /// Saat ekranına dokunarak ateş etme (korunan manuel seçenek + AssistiveTouch uyumlu).
     func manualTapFire() {
-        WKInterfaceDevice.current().play(.click)
+        if hapticOnFireEnabled {
+            playHapticWithBlanking(.click, blankSeconds: 0.14)
+        }
         motionQueue.addOperation { [weak self] in
             guard let self else { return }
             let now = Date().timeIntervalSince1970
             let event = FireEvent(source: .watchTap, timestamp: now, impulseStrength: 0)
             let gyro = self.lastSample?.rotationRate ?? .zero
             let aim = self.aimProcessor.currentPoint
-            self.sender.sendFire(event: event, aimPoint: aim, gyro: gyro, sensorHz: self.sensorFrequencyHz)
+            self.sender.sendFire(
+                event: event,
+                aimPoint: aim,
+                gyro: gyro,
+                sensorHz: self.sensorFrequencyHz,
+                processingMs: self.smoothedProcessingMs
+            )
             DispatchQueue.main.async {
                 self.lastFireLabel = "Dokunma ile ateş"
             }
         }
+    }
+
+    private func playHapticWithBlanking(_ type: WKHapticType, blankSeconds: Double) {
+        let now = Date().timeIntervalSince1970
+        motionQueue.addOperation { [weak self] in
+            self?.pinchDetector.notifyHapticTriggered(at: now, duration: blankSeconds)
+        }
+        WKInterfaceDevice.current().play(type)
     }
 
     // MARK: - Ham Sensör CSV Kaydı
@@ -234,6 +298,7 @@ final class MotionController: ObservableObject {
         } else {
             motionQueue.addOperation { [weak self] in
                 guard let self else { return }
+                self.startRawSensorsIfNeeded()
                 self.activeRecordingLabel = .gameplay
                 self.activeTrialIndex = 0
                 self.recorder.start(at: Date().timeIntervalSince1970)
@@ -250,6 +315,7 @@ final class MotionController: ObservableObject {
         motionQueue.addOperation { [weak self] in
             guard let self else { return }
             self.recorder.stop()
+            self.stopRawSensorsIfNeeded()
             let csv = self.recorder.exportCSV()
             let sampleCount = self.recorder.records.count
             let rate = self.samplingRate.rawValue
@@ -283,15 +349,16 @@ final class MotionController: ObservableObject {
         }
     }
 
-    // MARK: - 20-Tekrarlı Karşılaştırmalı Parmak Kalibrasyonu
+    // MARK: - Tam Otomatik 20-Tekrarlı Parmak Kalibrasyonu
 
-    /// Aşama 1: 5 saniye normal bilek hareketi kaydeder, ardından 20 parmak birleştirme denemesine geçer.
+    /// Elle düğmeye basma zorunluluğu olmadan 5 sn normal bilek hareketi + 20 otomatik parmak birleştirme başlatır.
     func startPinchCalibration() {
         normalPhaseTimer?.invalidate()
-        WKInterfaceDevice.current().play(.start)
+        playHapticWithBlanking(.start, blankSeconds: 0.16)
 
         motionQueue.addOperation { [weak self] in
             guard let self else { return }
+            self.startRawSensorsIfNeeded()
             self.calibrationSession = PinchCalibrationSession(targetPinchTrials: 20)
             self.calibrationSession.startNormalWristPhase()
             self.activeRecordingLabel = .normalWristMovement
@@ -302,7 +369,10 @@ final class MotionController: ObservableObject {
                 self.isRecordingCSV = true
                 self.calibrationPhase = self.calibrationSession.phase
                 self.calibrationNormalSecondsLeft = 5
-                self.lastCSVTransferStatus = "Kalibrasyon kaydı sürüyor"
+                self.calibrationAutoDetectedCount = 0
+                self.calibrationMissedCount = 0
+                self.calibrationGuidanceText = "Bileğinizi normal nişan alır gibi oynatın"
+                self.lastCSVTransferStatus = "Otomatik kalibrasyon kaydı sürüyor"
                 self.startNormalPhaseCountdown()
             }
         }
@@ -320,51 +390,24 @@ final class MotionController: ObservableObject {
             } else {
                 timer.invalidate()
                 self.calibrationNormalSecondsLeft = 0
-                self.beginPinchTrials()
+                self.beginAutomaticPinchTrials()
             }
         }
     }
 
-    func beginPinchTrials() {
+    private func beginAutomaticPinchTrials() {
         normalPhaseTimer?.invalidate()
-        WKInterfaceDevice.current().play(.directionUp)
+        playHapticWithBlanking(.directionUp, blankSeconds: 0.18)
         motionQueue.addOperation { [weak self] in
             guard let self else { return }
-            self.calibrationSession.beginPinchTrialsPhase()
+            let now = Date().timeIntervalSince1970
+            self.calibrationSession.beginPinchTrialsPhase(at: now)
             self.activeRecordingLabel = .pinchCalibration
             self.activeTrialIndex = 1
             let phase = self.calibrationSession.phase
             DispatchQueue.main.async {
                 self.calibrationPhase = phase
-            }
-        }
-    }
-
-    /// Kullanıcı bir parmak birleştirme denemesini yaptıktan sonra bir sonraki denemeye geçer (1..20).
-    func recordNextPinchTrial() {
-        WKInterfaceDevice.current().play(.click)
-        motionQueue.addOperation { [weak self] in
-            guard let self else { return }
-            let nextPhase = self.calibrationSession.commitCurrentPinchTrial()
-
-            switch nextPhase {
-            case .recordingPinchTrials(let completed, _):
-                self.activeTrialIndex = completed + 1
-                DispatchQueue.main.async {
-                    self.calibrationPhase = nextPhase
-                }
-            case .completed(let profile):
-                self.pinchDetector.config = profile.recommendedConfig
-                self.sender.sendCalibrationProfile(profile)
-                DispatchQueue.main.async {
-                    self.activeCalibrationProfile = profile
-                    self.pinchThresholdLevel = .calibrated
-                    self.calibrationPhase = nextPhase
-                }
-                WKInterfaceDevice.current().play(.success)
-                self.stopAndExportCSV(prefix: "calibration_20pinch")
-            default:
-                break
+                self.calibrationGuidanceText = "Şimdi parmağınızı birleştirin (1/20)"
             }
         }
     }
@@ -377,20 +420,39 @@ final class MotionController: ObservableObject {
             self.activeRecordingLabel = .gameplay
             self.activeTrialIndex = 0
             self.recorder.stop()
+            self.stopRawSensorsIfNeeded()
             DispatchQueue.main.async {
                 self.isRecordingCSV = false
                 self.calibrationPhase = .idle
                 self.calibrationNormalSecondsLeft = 0
+                self.calibrationGuidanceText = ""
             }
         }
+    }
+
+    // MARK: - Kalıcı Kalibrasyon Profili
+
+    private static func saveCalibrationProfile(_ profile: PinchCalibrationProfile) {
+        if let data = try? PacketCodec.encodeCalibrationProfile(profile) {
+            UserDefaults.standard.set(data, forKey: calibrationProfileStorageKey)
+        }
+    }
+
+    private static func loadSavedCalibrationProfile() -> PinchCalibrationProfile? {
+        guard let data = UserDefaults.standard.data(forKey: calibrationProfileStorageKey) else {
+            return nil
+        }
+        return try? PacketCodec.decodeCalibrationProfile(from: data)
     }
 
     // MARK: - Sensör İşleme
 
     private func handleDeviceMotion(_ motion: CMDeviceMotion) {
-        let now = Date().timeIntervalSince1970
+        let processingStart = Date().timeIntervalSince1970
+        let now = processingStart
         let hz = frequencyMeter.recordSample(at: now)
 
+        let q = motion.attitude.quaternion
         let sample = MotionSample(
             timestamp: now,
             pitch: motion.attitude.pitch,
@@ -405,22 +467,72 @@ final class MotionController: ObservableObject {
                 x: motion.userAcceleration.x,
                 y: motion.userAcceleration.y,
                 z: motion.userAcceleration.z
-            )
+            ),
+            quaternion: Quaternion(x: q.x, y: q.y, z: q.z, w: q.w)
         )
         lastSample = sample
 
-        // Nişangâh algoritması değiştirilmedi.
         let aim = aimProcessor.process(sample)
-
-        // Parmak birleştirme metrikleri ve ateş algılama.
         let metrics = pinchDetector.processWithMetrics(sample)
 
-        // Kalibrasyon aktifse tepe değerleri topla (kalibrasyon sırasında oyuna ateş gönderme).
+        // Kalibrasyon aktifse otomatik 20-tekrarlı algılamayı yürüt.
         let isCalibrating: Bool
+        var rowLabel = activeRecordingLabel
         switch calibrationSession.phase {
-        case .recordingNormalWrist, .recordingPinchTrials:
+        case .recordingNormalWrist:
             isCalibrating = true
-            calibrationSession.ingest(metrics: metrics)
+            _ = calibrationSession.processAutomaticSample(metrics: metrics, at: now)
+        case .recordingPinchTrials:
+            isCalibrating = true
+            let event = calibrationSession.processAutomaticSample(metrics: metrics, at: now)
+            switch event {
+            case .none:
+                break
+            case .trialAutoDetected(let completed, let target, let peak):
+                playHapticWithBlanking(.click, blankSeconds: 0.16)
+                activeTrialIndex = completed + 1
+                let phase = calibrationSession.phase
+                let detected = calibrationSession.autoDetectedTrials
+                let missed = calibrationSession.missedTrials
+                DispatchQueue.main.async { [weak self] in
+                    self?.calibrationPhase = phase
+                    self?.calibrationAutoDetectedCount = detected
+                    self?.calibrationMissedCount = missed
+                    self?.calibrationGuidanceText = String(
+                        format: "Algılandı (%.3fG) • Hazırlan (%d/%d)",
+                        peak, completed + 1, target
+                    )
+                }
+            case .trialRecordedAsMissed(let completed, let target, _):
+                // Algılanamayan hareketi de CSV'ye etiketli olarak kaydet ve devam et.
+                rowLabel = .pinchCalibrationMissed
+                playHapticWithBlanking(.notification, blankSeconds: 0.18)
+                activeTrialIndex = completed + 1
+                let phase = calibrationSession.phase
+                let detected = calibrationSession.autoDetectedTrials
+                let missed = calibrationSession.missedTrials
+                DispatchQueue.main.async { [weak self] in
+                    self?.calibrationPhase = phase
+                    self?.calibrationAutoDetectedCount = detected
+                    self?.calibrationMissedCount = missed
+                    self?.calibrationGuidanceText = "Zayıf sinyal kaydedildi • Devam (\(completed + 1)/\(target))"
+                }
+            case .completed(let profile):
+                pinchDetector.config = profile.recommendedConfig
+                Self.saveCalibrationProfile(profile)
+                sender.sendCalibrationProfile(profile)
+                playHapticWithBlanking(.success, blankSeconds: 0.20)
+                let phase = calibrationSession.phase
+                DispatchQueue.main.async { [weak self] in
+                    self?.activeCalibrationProfile = profile
+                    self?.pinchThresholdLevel = .calibrated
+                    self?.calibrationPhase = phase
+                    self?.calibrationAutoDetectedCount = profile.autoDetectedCount
+                    self?.calibrationMissedCount = profile.missedCount
+                    self?.calibrationGuidanceText = "20/20 otomatik tamamlandı!"
+                }
+                stopAndExportCSV(prefix: "auto_calibration_20pinch")
+            }
         case .idle, .completed:
             isCalibrating = false
         }
@@ -429,7 +541,7 @@ final class MotionController: ObservableObject {
         if recorder.isRecording {
             recorder.append(
                 timestamp: now,
-                label: activeRecordingLabel,
+                label: rowLabel,
                 trialIndex: activeTrialIndex,
                 targetRateHz: samplingRate.rawValue,
                 rawAccelerometer: latestRawAccelerometer,
@@ -445,26 +557,48 @@ final class MotionController: ObservableObject {
             )
         }
 
-        // 1) Normal oyunda parmak birleştirme algılandıysa anında titreşim + ateş paketi.
+        let elapsedMs = (Date().timeIntervalSince1970 - processingStart) * 1000.0
+        smoothedProcessingMs = smoothedProcessingMs == 0
+            ? elapsedMs
+            : (smoothedProcessingMs * 0.85 + elapsedMs * 0.15)
+
+        // 1) Normal oyunda parmak birleştirme algılandıysa anında (opsiyonel) titreşim + ateş paketi.
         if !isCalibrating, let fireEvent = metrics.fireEvent {
-            WKInterfaceDevice.current().play(.click)
-            sender.sendFire(event: fireEvent, aimPoint: aim, gyro: sample.rotationRate, sensorHz: hz)
+            if hapticOnFireEnabled {
+                // Titreşim öncesi bastırma penceresini açarak titreşimin tekrar tetiklemesini önle.
+                pinchDetector.notifyHapticTriggered(at: now)
+                WKInterfaceDevice.current().play(.click)
+            }
+            sender.sendFire(
+                event: fireEvent,
+                aimPoint: aim,
+                gyro: sample.rotationRate,
+                sensorHz: hz,
+                processingMs: smoothedProcessingMs
+            )
             DispatchQueue.main.async { [weak self] in
                 self?.lastFireLabel = String(format: "Parmak (%.3fG)", fireEvent.impulseStrength)
             }
         }
 
-        // 2) Güncel nişangâh konumunu paket birikmeden gönder.
-        sender.sendMotion(aimPoint: aim, gyro: sample.rotationRate, sensorHz: hz)
+        // 2) Güncel nişangâh konumunu paket birikmeden (~60 Hz tavanla) gönder.
+        sender.sendMotion(
+            aimPoint: aim,
+            gyro: sample.rotationRate,
+            sensorHz: hz,
+            processingMs: smoothedProcessingMs
+        )
 
-        // 3) Watch UI'yi ~10 Hz'de güncelleyerek CPU/pil tasarrufu sağla.
+        // 3) Watch UI'yi düşük sıklıkta (~6 Hz) güncelleyerek CPU/pil tasarrufu sağla.
         uiThrottleCounter += 1
-        let throttleStride = max(6, samplingRate.rawValue / 10)
+        let throttleStride = max(10, samplingRate.rawValue / 6)
         if uiThrottleCounter >= throttleStride {
             uiThrottleCounter = 0
             let sampleCount = recorder.records.count
+            let procMs = smoothedProcessingMs
             DispatchQueue.main.async { [weak self] in
                 self?.sensorFrequencyHz = hz
+                self?.sensorProcessingMs = procMs
                 self?.latestAim = aim
                 if self?.isRecordingCSV == true {
                     self?.recordedSampleCount = sampleCount

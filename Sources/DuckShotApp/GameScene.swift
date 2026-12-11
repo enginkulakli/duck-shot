@@ -7,6 +7,7 @@ import DuckShotCore
 final class GameScene: SKScene {
     var onHUDUpdate: ((Int, Int, Int) -> Void)?
     var onPhoneTapFire: ((NormalizedPoint) -> Void)?
+    var onFPSUpdate: ((Double) -> Void)?
 
     private var engine = GameEngine()
     private let haptics = HapticFeedbackManager()
@@ -19,7 +20,12 @@ final class GameScene: SKScene {
 
     private var lastUpdateTime: TimeInterval = 0
     private var currentAim: NormalizedPoint = .center
+    private let aimLock = NSLock()
+    private var pendingAim: NormalizedPoint?
     private var mascotShown = false
+
+    private var fpsFrameCount: Int = 0
+    private var fpsWindowStart: TimeInterval = 0
 
     override func didMove(to view: SKView) {
         scaleMode = .resizeFill
@@ -38,15 +44,21 @@ final class GameScene: SKScene {
         positionMascot(visible: mascotShown, animated: false)
     }
 
-    /// Apple Watch'tan gelen güncel nişangâh konumunu sahneye uygular.
+    /// Apple Watch'tan gelen güncel nişangâh konumunu çizim döngüsünü kilitlemeden tampona yazar.
     func updateAim(_ point: NormalizedPoint) {
-        currentAim = point.clamped()
-        positionCrosshair(at: currentAim)
+        let clamped = point.clamped()
+        aimLock.lock()
+        pendingAim = clamped
+        aimLock.unlock()
     }
 
     /// Apple Watch veya iPhone dokunmasından gelen ateş olayını işler.
     func handleFire(at point: NormalizedPoint) {
-        currentAim = point.clamped()
+        let clamped = point.clamped()
+        aimLock.lock()
+        pendingAim = nil
+        aimLock.unlock()
+        currentAim = clamped
         positionCrosshair(at: currentAim)
         animateCrosshairShot()
 
@@ -92,10 +104,31 @@ final class GameScene: SKScene {
     override func update(_ currentTime: TimeInterval) {
         if lastUpdateTime == 0 {
             lastUpdateTime = currentTime
+            fpsWindowStart = currentTime
             return
         }
         let dt = currentTime - lastUpdateTime
         lastUpdateTime = currentTime
+
+        // Sensör verisini çizim karesi başına en fazla 1 kez uygula (sensör <-> çizim ayrımı).
+        aimLock.lock()
+        let nextAim = pendingAim
+        pendingAim = nil
+        aimLock.unlock()
+        if let nextAim {
+            currentAim = nextAim
+            positionCrosshair(at: currentAim)
+        }
+
+        // Canlı FPS ölçümü (saniyede 1 kez raporlanır).
+        fpsFrameCount += 1
+        let fpsElapsed = currentTime - fpsWindowStart
+        if fpsElapsed >= 1.0 {
+            let measuredFPS = Double(fpsFrameCount) / fpsElapsed
+            fpsFrameCount = 0
+            fpsWindowStart = currentTime
+            onFPSUpdate?(measuredFPS)
+        }
 
         engine.update(deltaTime: dt)
         syncDucks()

@@ -8,7 +8,6 @@ import DuckShotCore
 /// oturumu otomatik olarak yeniden bağlar.
 final class WatchSessionReceiver: NSObject, ObservableObject {
     @Published private(set) var diagnostics: DiagnosticsSnapshot = .empty
-    @Published private(set) var currentAim: NormalizedPoint = .center
     @Published private(set) var latestCalibrationProfile: PinchCalibrationProfile?
     @Published private(set) var receivedCSVFiles: [URL] = []
     @Published var aimSettings: AimSettings = .default {
@@ -17,16 +16,27 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
         }
     }
 
+    /// Nişangâh konumu SwiftUI yeniden çizimini tetiklemeden doğrudan SpriteKit sahnesine aktarılır.
+    private(set) var currentAim: NormalizedPoint = .center
+
     var onAimUpdated: ((NormalizedPoint) -> Void)?
     var onFireReceived: ((FireEvent, NormalizedPoint) -> Void)?
     var onCalibrateReceived: (() -> Void)?
 
+    private static let savedCalibrationKey = "com.duckshot.ios.calibrationProfile.v3"
+
     private var telemetry = TelemetryTracker(maxPacketAgeSeconds: 0.25)
     private let stateQueue = DispatchQueue(label: "com.duckshot.ios.telemetryQueue", qos: .userInteractive)
+    private var lastDiagnosticsPublishTime: Double = 0
+    private let diagnosticsPublishInterval: Double = 0.20
     private var reconnectTimer: Timer?
 
     override init() {
         super.init()
+        if let data = UserDefaults.standard.data(forKey: Self.savedCalibrationKey),
+           let saved = try? PacketCodec.decodeCalibrationProfile(from: data) {
+            self.latestCalibrationProfile = saved
+        }
         loadSavedCSVFiles()
         activateSession()
         startReconnectMonitor()
@@ -34,6 +44,14 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
 
     deinit {
         reconnectTimer?.invalidate()
+    }
+
+    func recordFPS(_ fps: Double) {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.telemetry.recordFPS(fps)
+            self.publishSnapshot(force: false)
+        }
     }
 
     func activateSession() {
@@ -56,7 +74,7 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
         stateQueue.async { [weak self] in
             guard let self else { return }
             self.telemetry.markFalseFire()
-            self.publishSnapshot()
+            self.publishSnapshot(force: true)
         }
     }
 
@@ -65,7 +83,7 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
         stateQueue.async { [weak self] in
             guard let self else { return }
             self.telemetry.resetCounters()
-            self.publishSnapshot()
+            self.publishSnapshot(force: true)
         }
     }
 
@@ -131,36 +149,43 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
         stateQueue.async { [weak self] in
             guard let self else { return }
             let accepted = self.telemetry.recordIncomingPacket(packet, receivedAt: now)
-            self.publishSnapshot()
+            self.publishSnapshot(force: packet.kind != .motion)
 
             guard accepted else { return }
 
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                switch packet.kind {
-                case .motion:
-                    if let aim = packet.aimPoint {
-                        self.currentAim = aim
-                        self.onAimUpdated?(aim)
-                    }
-                case .fire:
-                    let aim = packet.aimPoint ?? self.currentAim
+            switch packet.kind {
+            case .motion:
+                if let aim = packet.aimPoint {
                     self.currentAim = aim
-                    if let event = packet.fireEvent {
-                        self.onFireReceived?(event, aim)
-                    }
-                case .calibrate:
-                    self.currentAim = .center
-                    self.onAimUpdated?(.center)
-                    self.onCalibrateReceived?()
-                case .ping:
-                    break
+                    // Nişangâh doğrudan SpriteKit sahnesine aktarılır (SwiftUI yeniden çizilmez).
+                    self.onAimUpdated?(aim)
                 }
+            case .fire:
+                let aim = packet.aimPoint ?? self.currentAim
+                self.currentAim = aim
+                if let event = packet.fireEvent {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onFireReceived?(event, aim)
+                    }
+                }
+            case .calibrate:
+                self.currentAim = .center
+                self.onAimUpdated?(.center)
+                DispatchQueue.main.async { [weak self] in
+                    self?.onCalibrateReceived?()
+                }
+            case .ping:
+                break
             }
         }
     }
 
-    private func publishSnapshot() {
+    private func publishSnapshot(force: Bool = false) {
+        let now = Date().timeIntervalSince1970
+        if !force && (now - lastDiagnosticsPublishTime) < diagnosticsPublishInterval {
+            return
+        }
+        lastDiagnosticsPublishTime = now
         let snap = telemetry.snapshot
         DispatchQueue.main.async { [weak self] in
             self?.diagnostics = snap
@@ -210,11 +235,12 @@ extension WatchSessionReceiver: WCSessionDelegate {
             stateQueue.async { [weak self] in
                 guard let self else { return }
                 self.telemetry.recordRoundTripLatency(rttSeconds: rtt)
-                self.publishSnapshot()
+                self.publishSnapshot(force: false)
             }
         }
         if let profileData = message["calibrationProfile"] as? Data,
            let profile = try? PacketCodec.decodeCalibrationProfile(from: profileData) {
+            UserDefaults.standard.set(profileData, forKey: Self.savedCalibrationKey)
             DispatchQueue.main.async { [weak self] in
                 self?.latestCalibrationProfile = profile
             }
