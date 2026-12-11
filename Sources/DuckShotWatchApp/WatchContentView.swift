@@ -2,11 +2,46 @@ import SwiftUI
 import DuckShotCore
 
 struct WatchContentView: View {
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     @ObservedObject var controller: MotionController
     @ObservedObject var sender: WatchSessionSender
     @State private var showCalibrationSheet = false
 
     var body: some View {
+        Group {
+            if isLuminanceReduced {
+                // Always On (kararmış ekran): minimum güç tüketimli sade durum ekranı.
+                VStack(spacing: 8) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 12, height: 12)
+                    Text("Duck Shot Aktif")
+                        .font(.headline)
+                    Text(sender.connectionStatus.displayNameTR)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("Bileği kaldırın veya ekrana dokunun")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+                .padding()
+            } else {
+                activeControlsView
+            }
+        }
+        .sheet(isPresented: $showCalibrationSheet) {
+            PinchCalibrationWatchView(controller: controller)
+        }
+        .onAppear {
+            controller.start()
+        }
+        .onChange(of: isLuminanceReduced) { _, reduced in
+            controller.updateScreenDimmed(reduced)
+        }
+    }
+
+    private var activeControlsView: some View {
         ScrollView {
             VStack(spacing: 8) {
                 // Bağlantı ve sensör frekansı üst bilgisi
@@ -132,15 +167,6 @@ struct WatchContentView: View {
                 .padding(.top, 2)
             }
             .padding(.horizontal, 6)
-        }
-        .sheet(isPresented: $showCalibrationSheet) {
-            PinchCalibrationWatchView(controller: controller)
-        }
-        .onAppear {
-            controller.start()
-        }
-        .onDisappear {
-            controller.stop()
         }
     }
 

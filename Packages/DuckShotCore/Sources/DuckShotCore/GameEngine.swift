@@ -224,6 +224,47 @@ public struct GameEngine: Sendable {
         }
     }
 
+    /// Hafif hedef yardımı: nişangâh uçan bir ördeğe yakınsa (`assistRadius` içinde),
+    /// nişangâhı nazikçe ördeğe doğru çeker ve kilitlenilen ördeğin ID'sini döndürür.
+    public func assistedAim(
+        for rawAim: NormalizedPoint,
+        enabled: Bool,
+        strength: Double
+    ) -> (point: NormalizedPoint, lockedDuckID: UUID?) {
+        let clampedRaw = rawAim.clamped()
+        guard enabled, strength > 0.01 else {
+            return (clampedRaw, nil)
+        }
+
+        let clampedStrength = min(max(strength, 0.0), 0.65)
+        let assistRadius = 0.145
+        var bestDuck: DuckEntity?
+        var bestDist = Double.greatestFiniteMagnitude
+
+        for duck in ducks where duck.state == .flying {
+            let dx = duck.position.x - clampedRaw.x
+            let dy = duck.position.y - clampedRaw.y
+            let dist = (dx * dx + dy * dy).squareRoot()
+            if dist <= assistRadius && dist < bestDist {
+                bestDist = dist
+                bestDuck = duck
+            }
+        }
+
+        guard let target = bestDuck else {
+            return (clampedRaw, nil)
+        }
+
+        // Yaklaştıkça yumuşak artan manyetik çekim faktörü (ani sıçrama yapmaz).
+        let proximity = max(0.0, 1.0 - (bestDist / assistRadius))
+        let pull = proximity * clampedStrength
+        let assisted = NormalizedPoint(
+            x: clampedRaw.x + (target.position.x - clampedRaw.x) * pull,
+            y: clampedRaw.y + (target.position.y - clampedRaw.y) * pull
+        ).clamped()
+        return (assisted, target.id)
+    }
+
     /// İsabet yüzdesi (0–100).
     public var accuracyPercent: Double {
         let total = hits + misses

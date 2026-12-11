@@ -356,10 +356,10 @@ final class DuckShotCoreTests: XCTestCase {
 
     func testAimProcessorQuaternionRelativeRotationSeparatesAxes() {
         var processor = AimProcessor(
-            settings: AimSettings(sensitivity: 1.0, smoothing: 1.0, jitterDeadzone: 0.0)
+            settings: AimSettings(sensitivity: 1.0, smoothing: 1.0, jitterDeadzone: 0.0, precisionCurve: 1.0)
         )
-        // Kalibrasyon anında bilek X etrafında 45° eğik
-        let halfRoll = (Double.pi / 4.0) / 2.0
+        // Kalibrasyon anında bilek X (namlu) etrafında 90° dik (silah tutuşu)
+        let halfRoll = (Double.pi / 2.0) / 2.0
         let qRef = Quaternion(x: sin(halfRoll), y: 0, z: 0, w: cos(halfRoll))
         let ref = MotionSample(
             timestamp: 1.0, pitch: 0, roll: 0, yaw: 0,
@@ -368,10 +368,10 @@ final class DuckShotCoreTests: XCTestCase {
         )
         _ = processor.process(ref)
 
-        // Referans duruşa göre yerel Z (yaw) etrafında saf -0.25 rad dönüş
+        // Dünya Z (yerçekimi ekseni) etrafında sağa -0.25 rad çevirme -> tam yatay sağa gitmeli!
         let halfYaw = -0.25 / 2.0
-        let qLocalYaw = Quaternion(x: 0, y: 0, z: sin(halfYaw), w: cos(halfYaw))
-        let qCur = qRef.multiplied(by: qLocalYaw).normalized()
+        let qWorldYaw = Quaternion(x: 0, y: 0, z: sin(halfYaw), w: cos(halfYaw))
+        let qCur = qWorldYaw.multiplied(by: qRef).normalized()
 
         let moved = MotionSample(
             timestamp: 1.016, pitch: 0, roll: 0, yaw: 0,
@@ -379,8 +379,18 @@ final class DuckShotCoreTests: XCTestCase {
             quaternion: qCur
         )
         let pt = processor.process(moved)
-        XCTAssertGreaterThan(pt.x, 0.65)
-        XCTAssertEqual(pt.y, 0.5, accuracy: 0.01)
+        XCTAssertGreaterThan(pt.x, 0.70, "Silah tutuşunda sağa dönüş yatayda sağa gitmeli")
+        XCTAssertEqual(pt.y, 0.5, accuracy: 0.005, "Silah tutuşunda dikey çapraz kayma olmamalı")
+
+        // Namlu etrafında bileği çevirmek (roll) nişangâhı kaydırmamalı
+        let halfBarrelTwist = 0.6 / 2.0
+        let qTwist = Quaternion(x: sin(halfBarrelTwist), y: 0, z: 0, w: cos(halfBarrelTwist))
+        let qTwisted = qRef.multiplied(by: qTwist).normalized()
+        let twistedPt = processor.process(
+            MotionSample(timestamp: 1.032, pitch: 0, roll: 0, yaw: 0, rotationRate: .zero, userAcceleration: .zero, quaternion: qTwisted)
+        )
+        XCTAssertEqual(twistedPt.x, 0.5, accuracy: 0.005)
+        XCTAssertEqual(twistedPt.y, 0.5, accuracy: 0.005)
     }
 
     func testPinchFireDetectorCatchesMultiSampleRampImpulse() {
@@ -536,5 +546,127 @@ final class DuckShotCoreTests: XCTestCase {
         XCTAssertEqual(completedProfile?.missedCount, 4)
         XCTAssertEqual(detectedEvents, 16)
         XCTAssertEqual(missedEvents, 3) // 20. deneme .completed döndürür
+    }
+
+    // MARK: - v0.4.0 Hızlı Ateşleme (4–5 atış/sn), Ayrı Hassasiyet, Hedef Yardımı ve İkili Paket Testleri
+
+    func testRapidFireDetectsFivePinchesPerSecondWithHapticsEnabled() {
+        var detector = PinchFireDetector(config: .default)
+        _ = detector.process(
+            MotionSample(timestamp: 100.00, pitch: 0, roll: 0, yaw: 0, rotationRate: .zero, userAcceleration: .zero)
+        )
+
+        var firedCount = 0
+        var t = 100.02
+
+        // 1 saniye içinde her 200 ms'de bir 5 seri parmak birleştirme + her atışta titreşim bastırma
+        for _ in 0..<5 {
+            // Parmak darbesi
+            if detector.process(
+                MotionSample(
+                    timestamp: t, pitch: 0, roll: 0, yaw: 0,
+                    rotationRate: Vector3(x: 0.12, y: 0.08, z: 0.05),
+                    userAcceleration: Vector3(x: 0.085, y: 0.035, z: 0.02)
+                )
+            ) != nil {
+                firedCount += 1
+                detector.notifyHapticTriggered(at: t)
+            }
+
+            // 40 ms sonra gelen Taptic Engine titreşim yankısı ateşlememeli
+            let hapticEcho = detector.process(
+                MotionSample(
+                    timestamp: t + 0.04, pitch: 0, roll: 0, yaw: 0,
+                    rotationRate: Vector3(x: 0.04, y: 0.04, z: 0.04),
+                    userAcceleration: Vector3(x: 0.22, y: 0.08, z: 0.06)
+                )
+            )
+            XCTAssertNil(hapticEcho, "Titreşim yankısı yanlış ateşleme yapmamalı")
+
+            // 110 ms sonra tabana dönüş
+            _ = detector.process(
+                MotionSample(
+                    timestamp: t + 0.11, pitch: 0, roll: 0, yaw: 0,
+                    rotationRate: .zero, userAcceleration: .zero
+                )
+            )
+
+            t += 0.20 // 5 Hz seri ateşleme (200 ms aralık)
+        }
+
+        XCTAssertEqual(firedCount, 5, "Saniyede 5 ardışık parmak hareketi eksiksiz algılanmalı")
+    }
+
+    func testSeparateHorizontalAndVerticalSensitivityWithPrecisionCurve() {
+        var processor = AimProcessor(
+            settings: AimSettings(
+                horizontalSensitivity: 2.0,
+                verticalSensitivity: 0.8,
+                smoothing: 1.0,
+                jitterDeadzone: 0.0,
+                precisionCurve: 1.35
+            )
+        )
+        let ref = MotionSample(
+            timestamp: 1.0, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        _ = processor.process(ref)
+
+        // Eşit yatay ve dikey açısal hareket (0.15 rad) -> yatay çok daha fazla hareket etmeli
+        let moved = MotionSample(
+            timestamp: 1.016, pitch: 0.15, roll: 0, yaw: -0.15,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        let pt = processor.process(moved)
+        let deltaX = pt.x - 0.5
+        let deltaY = pt.y - 0.5
+        XCTAssertGreaterThan(deltaX, deltaY * 1.8)
+    }
+
+    func testGameEngineAimAssistPullsGentlyWhenEnabled() {
+        var engine = GameEngine()
+        let duck = DuckEntity(
+            position: NormalizedPoint(x: 0.55, y: 0.65),
+            velocityX: 0.1,
+            velocityY: 0.0
+        )
+        engine.addDuck(duck)
+
+        let rawAim = NormalizedPoint(x: 0.50, y: 0.62)
+
+        let disabled = engine.assistedAim(for: rawAim, enabled: false, strength: 0.4)
+        XCTAssertEqual(disabled.point, rawAim)
+        XCTAssertNil(disabled.lockedDuckID)
+
+        let enabled = engine.assistedAim(for: rawAim, enabled: true, strength: 0.4)
+        XCTAssertEqual(enabled.lockedDuckID, duck.id)
+        XCTAssertGreaterThan(enabled.point.x, rawAim.x)
+        XCTAssertLessThan(enabled.point.x, duck.position.x)
+        XCTAssertGreaterThan(enabled.point.y, rawAim.y)
+    }
+
+    func testBinaryMotionPacketCodecCompactSizeAndRoundTrip() throws {
+        let motion = WatchPacket(
+            kind: .motion,
+            sequence: 1234,
+            sentTimestamp: 1700000123.456,
+            sensorFrequencyHz: 99.5,
+            sensorProcessingMs: 0.18,
+            aimPoint: NormalizedPoint(x: 0.6125, y: 0.4375),
+            gyro: Vector3(x: 0.25, y: -0.5, z: 0.125)
+        )
+        let data = try PacketCodec.encode(motion)
+        XCTAssertEqual(data.count, 41, "İkili hareket paketi 41 bayt olmalı")
+
+        let decoded = try PacketCodec.decodePacket(from: data)
+        XCTAssertEqual(decoded.kind, .motion)
+        XCTAssertEqual(decoded.sequence, 1234)
+        XCTAssertEqual(decoded.sentTimestamp, 1700000123.456, accuracy: 0.0001)
+        XCTAssertEqual(decoded.sensorFrequencyHz, 99.5, accuracy: 0.01)
+        XCTAssertEqual(decoded.sensorProcessingMs ?? 0, 0.18, accuracy: 0.001)
+        XCTAssertEqual(decoded.aimPoint?.x ?? 0, 0.6125, accuracy: 0.0001)
+        XCTAssertEqual(decoded.aimPoint?.y ?? 0, 0.4375, accuracy: 0.0001)
+        XCTAssertEqual(decoded.gyro?.y ?? 0, -0.5, accuracy: 0.0001)
     }
 }

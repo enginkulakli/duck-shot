@@ -69,6 +69,19 @@ public struct Quaternion: Codable, Equatable, Sendable {
         let yaw = atan2(sinY, cosY)
         return (yaw: yaw, pitch: pitch)
     }
+
+    /// 3B vektörü bu birim kuaterniyon ile döndürür (`q * v * q^-1`).
+    public func rotate(_ v: Vector3) -> Vector3 {
+        let q = normalized()
+        let tx = 2.0 * (q.y * v.z - q.z * v.y)
+        let ty = 2.0 * (q.z * v.x - q.x * v.z)
+        let tz = 2.0 * (q.x * v.y - q.y * v.x)
+        return Vector3(
+            x: v.x + q.w * tx + (q.y * tz - q.z * ty),
+            y: v.y + q.w * ty + (q.z * tx - q.x * tz),
+            z: v.z + q.w * tz + (q.x * ty - q.y * tx)
+        )
+    }
 }
 
 /// Normalize edilmiş ekran koordinatı: x ve y [0.0, 1.0] aralığındadır.
@@ -92,39 +105,89 @@ public struct NormalizedPoint: Codable, Equatable, Sendable {
     }
 }
 
-/// Nişangâh hassasiyet, yumuşatma ve titreme filtresi ayarları.
+/// Nişangâh hassasiyet, yumuşatma, titreme filtresi ve hafif hedef yardımı ayarları (v0.4.0).
 public struct AimSettings: Codable, Equatable, Sendable {
-    /// Hareket hassasiyeti çarpanı (0.4 – 3.0).
-    public var sensitivity: Double
-    /// Üstel yumuşatma katsayısı (0.05 = çok yumuşak, 1.0 = ham/anlık).
+    /// Yatay (sağ-sol) hareket hassasiyeti çarpanı (0.4 – 3.5).
+    public var horizontalSensitivity: Double
+    /// Dikey (yukarı-aşağı) hareket hassasiyeti çarpanı (0.4 – 3.5).
+    public var verticalSensitivity: Double
+    /// Üstel yumuşatma temel katsayısı (0.05 = çok yumuşak, 1.0 = ham/anlık).
     public var smoothing: Double
     /// Titreme filtresi eşiği (radyan cinsinden küçük hareketleri bastırır).
     public var jitterDeadzone: Double
+    /// Küçük hareketlerde ince nişan alma eğrisi (1.0 = doğrusal, >1.0 = merkezde daha hassas).
+    public var precisionCurve: Double
     /// Yatay ekseni ters çevir (sol/sağ bilek tercihi için).
     public var invertHorizontal: Bool
     /// Dikey ekseni ters çevir.
     public var invertVertical: Bool
+    /// Hafif hedef yardımı (nişangâh uçan ördeğe çok yaklaştığında nazikçe hedefe yardımcı olur).
+    public var aimAssistEnabled: Bool
+    /// Hedef yardımı çekim şiddeti (0.0 – 0.65).
+    public var aimAssistStrength: Double
+
+    /// Geriye dönük uyumluluk için bileşik hassasiyet özelliği.
+    public var sensitivity: Double {
+        get { (horizontalSensitivity + verticalSensitivity) * 0.5 }
+        set {
+            horizontalSensitivity = newValue
+            verticalSensitivity = newValue
+        }
+    }
 
     public static let `default` = AimSettings(
-        sensitivity: 1.35,
-        smoothing: 0.28,
-        jitterDeadzone: 0.012,
+        horizontalSensitivity: 1.40,
+        verticalSensitivity: 1.45,
+        smoothing: 0.30,
+        jitterDeadzone: 0.008,
+        precisionCurve: 1.25,
         invertHorizontal: false,
-        invertVertical: false
+        invertVertical: false,
+        aimAssistEnabled: true,
+        aimAssistStrength: 0.35
     )
 
     public init(
-        sensitivity: Double = 1.35,
-        smoothing: Double = 0.28,
-        jitterDeadzone: Double = 0.012,
+        sensitivity: Double,
+        smoothing: Double = 0.30,
+        jitterDeadzone: Double = 0.008,
+        precisionCurve: Double = 1.0,
         invertHorizontal: Bool = false,
-        invertVertical: Bool = false
+        invertVertical: Bool = false,
+        aimAssistEnabled: Bool = true,
+        aimAssistStrength: Double = 0.35
     ) {
-        self.sensitivity = sensitivity
+        self.horizontalSensitivity = sensitivity
+        self.verticalSensitivity = sensitivity
         self.smoothing = smoothing
         self.jitterDeadzone = jitterDeadzone
+        self.precisionCurve = precisionCurve
         self.invertHorizontal = invertHorizontal
         self.invertVertical = invertVertical
+        self.aimAssistEnabled = aimAssistEnabled
+        self.aimAssistStrength = aimAssistStrength
+    }
+
+    public init(
+        horizontalSensitivity: Double = 1.40,
+        verticalSensitivity: Double = 1.45,
+        smoothing: Double = 0.30,
+        jitterDeadzone: Double = 0.008,
+        precisionCurve: Double = 1.25,
+        invertHorizontal: Bool = false,
+        invertVertical: Bool = false,
+        aimAssistEnabled: Bool = true,
+        aimAssistStrength: Double = 0.35
+    ) {
+        self.horizontalSensitivity = horizontalSensitivity
+        self.verticalSensitivity = verticalSensitivity
+        self.smoothing = smoothing
+        self.jitterDeadzone = jitterDeadzone
+        self.precisionCurve = precisionCurve
+        self.invertHorizontal = invertHorizontal
+        self.invertVertical = invertVertical
+        self.aimAssistEnabled = aimAssistEnabled
+        self.aimAssistStrength = aimAssistStrength
     }
 }
 

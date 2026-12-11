@@ -2,24 +2,31 @@ import Foundation
 import WatchConnectivity
 import DuckShotCore
 
-/// Apple Watch -> iPhone düşük gecikmeli WatchConnectivity göndericisi.
-/// Hareket paketleri için "son-değer-kazanır" (latest-wins) mekanizması kullanarak
-/// eski paketlerin kuyrukta birikmesini engeller.
+/// Apple Watch -> iPhone düşük gecikmeli WatchConnectivity göndericisi (v0.4.0).
+/// - Hareket paketleri 41 baytlık ikili formatta ve "son-değer-kazanır" (latest-wins) ile gönderilir.
+/// - `inFlightStartedAt` zaman aşımı (0.75 sn) ile ekran kararması veya anlık Bluetooth kopmasında
+///   in-flight kilidinin asla takılı kalmamasını garanti eder.
+/// - iPhone'dan gelen uzaktan kalibrasyon ve ayar güncellemelerini anında işler.
 final class WatchSessionSender: NSObject, ObservableObject {
     @Published private(set) var connectionStatus: ConnectionStatus = .disconnected
     @Published private(set) var lastRTTMs: Double = 0
 
-    /// iPhone'dan gelen hassasiyet/yumuşatma/titreme ayar güncellemeleri için geri çağırım.
+    /// iPhone'dan gelen hassasiyet/yumuşatma/titreme/hedef yardımı ayar güncellemeleri.
     var onSettingsReceived: ((AimSettings) -> Void)?
+    /// iPhone'dan "Merkezle" düğmesine basıldığında Watch tarafında kalibrasyonu tetikler.
+    var onRemoteCalibrateRequested: (() -> Void)?
 
     private var sequence: UInt64 = 0
     private let sendQueue = DispatchQueue(label: "com.duckshot.watch.sendQueue", qos: .userInteractive)
 
-    /// Tek in-flight hareket paketi kilidi: eski paketlerin birikmesini önler.
+    /// Tek in-flight hareket paketi kilidi + kilitlenme önleyici zaman aşımı.
     private var isMotionInFlight = false
+    private var inFlightStartedAt: Double = 0
+    private let maxInFlightSeconds: Double = 0.75
     private var pendingMotionPacket: WatchPacket?
     private var lastMotionSentTime: Double = 0
     private let minMotionSendInterval: Double = 1.0 / 60.0
+
     private var reconnectTimer: Timer?
     private var pingTimer: Timer?
 
@@ -49,12 +56,29 @@ final class WatchSessionSender: NSObject, ObservableObject {
         }
     }
 
-    /// Hareket paketini kuyruğa yığmadan ve gereksiz sıklıkta (en fazla ~60 Hz) göndermeden
-    /// yalnızca en güncel örneği iletir.
+    /// Ekran uyandığında veya uygulama öne geldiğinde bağlantıyı ve in-flight durumunu anında toparlar.
+    func ensureConnected() {
+        sendQueue.async { [weak self] in
+            guard let self else { return }
+            self.isMotionInFlight = false
+            self.pendingMotionPacket = nil
+            self.inFlightStartedAt = 0
+        }
+        activateSession()
+        sendPing()
+    }
+
+    /// Hareket paketini kuyruğa yığmadan (~60 Hz tavanla) ve 41 bayt ikili formatta iletir.
     func sendMotion(aimPoint: NormalizedPoint, gyro: Vector3, sensorHz: Double, processingMs: Double) {
         sendQueue.async { [weak self] in
             guard let self else { return }
             let now = Date().timeIntervalSince1970
+
+            // Önceki in-flight paket zaman aşımına uğradıysa kilidi serbest bırak (donmayı önler).
+            if self.isMotionInFlight && (now - self.inFlightStartedAt) > self.maxInFlightSeconds {
+                self.isMotionInFlight = false
+            }
+
             if (now - self.lastMotionSentTime) < self.minMotionSendInterval {
                 return
             }
@@ -71,13 +95,12 @@ final class WatchSessionSender: NSObject, ObservableObject {
             )
 
             if self.isMotionInFlight {
-                // Önceki paket henüz ulaşmadıysa yalnızca en son veriyi sakla (birikmeyi engelle).
                 self.pendingMotionPacket = packet
                 return
             }
 
             self.lastMotionSentTime = now
-            self.dispatchMotionPacket(packet)
+            self.dispatchMotionPacket(packet, at: now)
         }
     }
 
@@ -116,8 +139,7 @@ final class WatchSessionSender: NSObject, ObservableObject {
         }
     }
 
-    /// Kaydedilen ham sensör CSV dosyasını arka plan kanalıyla (gerçek zamanlı nişangâh akışını
-    /// etkilemeden) iPhone'a aktarır.
+    /// Kaydedilen ham sensör CSV dosyasını arka plan kanalıyla iPhone'a aktarır.
     func transferCSVFile(at fileURL: URL, metadata: [String: Any] = [:]) {
         let session = WCSession.default
         guard session.activationState == .activated else { return }
@@ -132,17 +154,19 @@ final class WatchSessionSender: NSObject, ObservableObject {
         session.sendMessage(["calibrationProfile": data], replyHandler: nil, errorHandler: nil)
     }
 
-    private func dispatchMotionPacket(_ packet: WatchPacket) {
+    private func dispatchMotionPacket(_ packet: WatchPacket, at timestamp: Double) {
         let session = WCSession.default
         guard session.activationState == .activated, session.isReachable else {
             pendingMotionPacket = nil
             isMotionInFlight = false
+            inFlightStartedAt = 0
             updateStatus(.reconnecting)
             return
         }
 
         guard let data = try? PacketCodec.encode(packet) else { return }
         isMotionInFlight = true
+        inFlightStartedAt = timestamp
 
         session.sendMessageData(data, replyHandler: { [weak self] _ in
             self?.finishMotionInFlight()
@@ -157,9 +181,12 @@ final class WatchSessionSender: NSObject, ObservableObject {
             guard let self else { return }
             if let next = self.pendingMotionPacket {
                 self.pendingMotionPacket = nil
-                self.dispatchMotionPacket(next)
+                let now = Date().timeIntervalSince1970
+                self.lastMotionSentTime = now
+                self.dispatchMotionPacket(next, at: now)
             } else {
                 self.isMotionInFlight = false
+                self.inFlightStartedAt = 0
             }
         }
     }
@@ -178,8 +205,8 @@ final class WatchSessionSender: NSObject, ObservableObject {
 
     private func startMaintenanceTimers() {
         DispatchQueue.main.async { [weak self] in
-            // Kopma durumunda her 2 saniyede bir yeniden bağlanma denemesi.
-            self?.reconnectTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            // Kopma durumunda her 1.5 saniyede bir hızlı yeniden bağlanma denemesi.
+            self?.reconnectTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 let session = WCSession.default
                 if session.activationState != .activated {
@@ -188,7 +215,7 @@ final class WatchSessionSender: NSObject, ObservableObject {
                 self.refreshStatus(for: session)
             }
 
-            // Her 1 saniyede bir ping ile RTT/2 gecikmesi ölçümü.
+            // Her 1 saniyede bir ping ile RTT/2 gecikmesi ölçümü ve canlı bağlantı doğrulaması.
             self?.pingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 self?.sendPing()
             }
@@ -205,11 +232,12 @@ final class WatchSessionSender: NSObject, ObservableObject {
             DispatchQueue.main.async {
                 self?.lastRTTMs = (rtt * 1000.0) / 2.0
             }
-            // Ölçülen RTT değerini iPhone tanılama ekranına da bildir.
             if session.isReachable {
                 session.sendMessage(["type": "rtt", "rtt": rtt], replyHandler: nil, errorHandler: nil)
             }
-        }, errorHandler: nil)
+        }, errorHandler: { [weak self] _ in
+            self?.updateStatus(.reconnecting)
+        })
     }
 
     private func refreshStatus(for session: WCSession) {
@@ -229,6 +257,20 @@ final class WatchSessionSender: NSObject, ObservableObject {
             }
         }
     }
+
+    private func handleControlMessage(_ message: [String: Any]) {
+        if let settingsData = message["settings"] as? Data,
+           let settings = try? PacketCodec.decodeSettings(from: settingsData) {
+            DispatchQueue.main.async { [weak self] in
+                self?.onSettingsReceived?(settings)
+            }
+        }
+        if let type = message["type"] as? String, type == "calibrateRequest" {
+            DispatchQueue.main.async { [weak self] in
+                self?.onRemoteCalibrateRequested?()
+            }
+        }
+    }
 }
 
 extension WatchSessionSender: WCSessionDelegate {
@@ -238,6 +280,12 @@ extension WatchSessionSender: WCSessionDelegate {
 
     func sessionReachabilityDidChange(_ session: WCSession) {
         refreshStatus(for: session)
+        if session.isReachable {
+            sendQueue.async { [weak self] in
+                self?.isMotionInFlight = false
+                self?.inFlightStartedAt = 0
+            }
+        }
     }
 
     func session(_ session: WCSession, didReceiveMessage message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
@@ -245,21 +293,11 @@ extension WatchSessionSender: WCSessionDelegate {
             replyHandler(["type": "pong", "t": message["t"] ?? 0])
             return
         }
-        if let settingsData = message["settings"] as? Data,
-           let settings = try? PacketCodec.decodeSettings(from: settingsData) {
-            DispatchQueue.main.async { [weak self] in
-                self?.onSettingsReceived?(settings)
-            }
-        }
+        handleControlMessage(message)
         replyHandler(["ok": true])
     }
 
     func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
-        if let settingsData = message["settings"] as? Data,
-           let settings = try? PacketCodec.decodeSettings(from: settingsData) {
-            DispatchQueue.main.async { [weak self] in
-                self?.onSettingsReceived?(settings)
-            }
-        }
+        handleControlMessage(message)
     }
 }

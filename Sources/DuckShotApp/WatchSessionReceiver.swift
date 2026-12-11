@@ -12,6 +12,9 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
     @Published private(set) var receivedCSVFiles: [URL] = []
     @Published var aimSettings: AimSettings = .default {
         didSet {
+            if let data = try? PacketCodec.encodeSettings(aimSettings) {
+                UserDefaults.standard.set(data, forKey: Self.savedSettingsKey)
+            }
             sendSettingsToWatch(aimSettings)
         }
     }
@@ -24,6 +27,7 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
     var onCalibrateReceived: (() -> Void)?
 
     private static let savedCalibrationKey = "com.duckshot.ios.calibrationProfile.v3"
+    private static let savedSettingsKey = "com.duckshot.ios.aimSettings.v4"
 
     private var telemetry = TelemetryTracker(maxPacketAgeSeconds: 0.25)
     private let stateQueue = DispatchQueue(label: "com.duckshot.ios.telemetryQueue", qos: .userInteractive)
@@ -33,6 +37,10 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        if let settingsData = UserDefaults.standard.data(forKey: Self.savedSettingsKey),
+           let savedSettings = try? PacketCodec.decodeSettings(from: settingsData) {
+            self.aimSettings = savedSettings
+        }
         if let data = UserDefaults.standard.data(forKey: Self.savedCalibrationKey),
            let saved = try? PacketCodec.decodeCalibrationProfile(from: data) {
             self.latestCalibrationProfile = saved
@@ -52,6 +60,14 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
             self.telemetry.recordFPS(fps)
             self.publishSnapshot(force: false)
         }
+    }
+
+    /// iPhone ekranından tek dokunuşla Apple Watch'un mevcut bilek pozisyonunu merkezlemesini ister.
+    func requestRemoteCalibration() {
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        guard session.activationState == .activated, session.isReachable else { return }
+        session.sendMessage(["type": "calibrateRequest"], replyHandler: nil, errorHandler: nil)
     }
 
     func activateSession() {
