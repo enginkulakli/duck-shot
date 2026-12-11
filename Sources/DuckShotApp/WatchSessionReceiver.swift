@@ -9,6 +9,8 @@ import DuckShotCore
 final class WatchSessionReceiver: NSObject, ObservableObject {
     @Published private(set) var diagnostics: DiagnosticsSnapshot = .empty
     @Published private(set) var currentAim: NormalizedPoint = .center
+    @Published private(set) var latestCalibrationProfile: PinchCalibrationProfile?
+    @Published private(set) var receivedCSVFiles: [URL] = []
     @Published var aimSettings: AimSettings = .default {
         didSet {
             sendSettingsToWatch(aimSettings)
@@ -25,6 +27,7 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        loadSavedCSVFiles()
         activateSession()
         startReconnectMonitor()
     }
@@ -210,5 +213,54 @@ extension WatchSessionReceiver: WCSessionDelegate {
                 self.publishSnapshot()
             }
         }
+        if let profileData = message["calibrationProfile"] as? Data,
+           let profile = try? PacketCodec.decodeCalibrationProfile(from: profileData) {
+            DispatchQueue.main.async { [weak self] in
+                self?.latestCalibrationProfile = profile
+            }
+        }
+    }
+
+    func session(_ session: WCSession, didReceive file: WCSessionFile) {
+        let dir = Self.csvLogsDirectory()
+        let fileName = (file.metadata?["fileName"] as? String) ?? file.fileURL.lastPathComponent
+        let destination = dir.appendingPathComponent(fileName)
+
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.copyItem(at: file.fileURL, to: destination)
+            loadSavedCSVFiles()
+        } catch {
+            // Dosya aktarım hatası oyun akışını kesmemeli.
+        }
+    }
+
+    func loadSavedCSVFiles() {
+        let dir = Self.csvLogsDirectory()
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.creationDateKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        let sorted = urls
+            .filter { $0.pathExtension.lowercased() == "csv" }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+        DispatchQueue.main.async { [weak self] in
+            self?.receivedCSVFiles = sorted
+        }
+    }
+
+    func deleteCSVFile(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        loadSavedCSVFiles()
+    }
+
+    private static func csvLogsDirectory() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return docs.appendingPathComponent("SensorLogs", isDirectory: true)
     }
 }

@@ -53,7 +53,7 @@ final class HapticFeedbackManager {
 
         do {
             let pattern = try CHHapticPattern(events: [event], parameters: [])
-            let player = try engine.makePlayer(withPattern: pattern)
+            let player = try engine.makePlayer(with: pattern)
             try engine.start()
             try player.start(atTime: CHHapticTimeImmediate)
         } catch {

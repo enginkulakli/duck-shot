@@ -1,7 +1,7 @@
 import Foundation
 
 /// WatchConnectivity üzerinden düşük ek yüklü veri aktarımı için
-/// `WatchPacket` ve `AimSettings` kodlama/çözme yardımcısı.
+/// `WatchPacket`, `AimSettings` ve `PinchCalibrationProfile` kodlama/çözme yardımcısı.
 public enum PacketCodec {
     private static let encoder = JSONEncoder()
     private static let decoder = JSONDecoder()
@@ -20,5 +20,13 @@ public enum PacketCodec {
 
     public static func decodeSettings(from data: Data) throws -> AimSettings {
         try decoder.decode(AimSettings.self, from: data)
+    }
+
+    public static func encodeCalibrationProfile(_ profile: PinchCalibrationProfile) throws -> Data {
+        try encoder.encode(profile)
+    }
+
+    public static func decodeCalibrationProfile(from data: Data) throws -> PinchCalibrationProfile {
+        try decoder.decode(PinchCalibrationProfile.self, from: data)
     }
 }

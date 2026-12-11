@@ -105,6 +105,22 @@ final class WatchSessionSender: NSObject, ObservableObject {
         }
     }
 
+    /// Kaydedilen ham sensör CSV dosyasını arka plan kanalıyla (gerçek zamanlı nişangâh akışını
+    /// etkilemeden) iPhone'a aktarır.
+    func transferCSVFile(at fileURL: URL, metadata: [String: Any] = [:]) {
+        let session = WCSession.default
+        guard session.activationState == .activated else { return }
+        session.transferFile(fileURL, metadata: metadata)
+    }
+
+    /// 20-tekrarlı parmak kalibrasyonu profilini iPhone Tanılama ekranına iletir.
+    func sendCalibrationProfile(_ profile: PinchCalibrationProfile) {
+        let session = WCSession.default
+        guard session.activationState == .activated, session.isReachable else { return }
+        guard let data = try? PacketCodec.encodeCalibrationProfile(profile) else { return }
+        session.sendMessage(["calibrationProfile": data], replyHandler: nil, errorHandler: nil)
+    }
+
     private func dispatchMotionPacket(_ packet: WatchPacket) {
         let session = WCSession.default
         guard session.activationState == .activated, session.isReachable else {
