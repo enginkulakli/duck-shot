@@ -18,6 +18,8 @@ final class WatchSessionSender: NSObject, ObservableObject {
     /// Tek in-flight hareket paketi kilidi: eski paketlerin birikmesini önler.
     private var isMotionInFlight = false
     private var pendingMotionPacket: WatchPacket?
+    private var lastMotionSentTime: Double = 0
+    private let minMotionSendInterval: Double = 1.0 / 60.0
     private var reconnectTimer: Timer?
     private var pingTimer: Timer?
 
@@ -47,16 +49,23 @@ final class WatchSessionSender: NSObject, ObservableObject {
         }
     }
 
-    /// Hareket paketini kuyruğa yığmadan, yalnızca en güncel örneği gönderir.
-    func sendMotion(aimPoint: NormalizedPoint, gyro: Vector3, sensorHz: Double) {
+    /// Hareket paketini kuyruğa yığmadan ve gereksiz sıklıkta (en fazla ~60 Hz) göndermeden
+    /// yalnızca en güncel örneği iletir.
+    func sendMotion(aimPoint: NormalizedPoint, gyro: Vector3, sensorHz: Double, processingMs: Double) {
         sendQueue.async { [weak self] in
             guard let self else { return }
+            let now = Date().timeIntervalSince1970
+            if (now - self.lastMotionSentTime) < self.minMotionSendInterval {
+                return
+            }
+
             self.sequence &+= 1
             let packet = WatchPacket(
                 kind: .motion,
                 sequence: self.sequence,
-                sentTimestamp: Date().timeIntervalSince1970,
+                sentTimestamp: now,
                 sensorFrequencyHz: sensorHz,
+                sensorProcessingMs: processingMs,
                 aimPoint: aimPoint,
                 gyro: gyro
             )
@@ -67,12 +76,13 @@ final class WatchSessionSender: NSObject, ObservableObject {
                 return
             }
 
+            self.lastMotionSentTime = now
             self.dispatchMotionPacket(packet)
         }
     }
 
-    /// Ateş olayını hareket kuyruğunu beklemeden anında gönderir.
-    func sendFire(event: FireEvent, aimPoint: NormalizedPoint, gyro: Vector3, sensorHz: Double) {
+    /// Ateş olayını hareket kuyruğunu beklemeden 0 ms ek gecikmeyle anında gönderir.
+    func sendFire(event: FireEvent, aimPoint: NormalizedPoint, gyro: Vector3, sensorHz: Double, processingMs: Double = 0) {
         sendQueue.async { [weak self] in
             guard let self else { return }
             self.sequence &+= 1
@@ -81,6 +91,7 @@ final class WatchSessionSender: NSObject, ObservableObject {
                 sequence: self.sequence,
                 sentTimestamp: Date().timeIntervalSince1970,
                 sensorFrequencyHz: sensorHz,
+                sensorProcessingMs: processingMs,
                 aimPoint: aimPoint,
                 gyro: gyro,
                 fireEvent: event

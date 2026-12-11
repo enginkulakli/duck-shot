@@ -19,6 +19,58 @@ public struct Vector3: Codable, Equatable, Sendable {
     }
 }
 
+/// 3B yönelim kuaterniyonu (CMQuaternion karşılığı; eksen karışması olmadan göreli dönüş hesaplar).
+public struct Quaternion: Codable, Equatable, Sendable {
+    public var x: Double
+    public var y: Double
+    public var z: Double
+    public var w: Double
+
+    public static let identity = Quaternion(x: 0, y: 0, z: 0, w: 1)
+
+    public init(x: Double, y: Double, z: Double, w: Double) {
+        self.x = x
+        self.y = y
+        self.z = z
+        self.w = w
+    }
+
+    /// Birim kuaterniyon eşleniği (tersi).
+    public var conjugated: Quaternion {
+        Quaternion(x: -x, y: -y, z: -z, w: w)
+    }
+
+    public func normalized() -> Quaternion {
+        let len = (x * x + y * y + z * z + w * w).squareRoot()
+        guard len > 1e-9 else { return .identity }
+        return Quaternion(x: x / len, y: y / len, z: z / len, w: w / len)
+    }
+
+    /// Hamilton kuaterniyon çarpımı (`self * other`).
+    public func multiplied(by other: Quaternion) -> Quaternion {
+        Quaternion(
+            x: w * other.x + x * other.w + y * other.z - z * other.y,
+            y: w * other.y - x * other.z + y * other.w + z * other.x,
+            z: w * other.z + x * other.y - y * other.x + z * other.w,
+            w: w * other.w - x * other.x - y * other.y - z * other.z
+        )
+    }
+
+    /// Göreli kuaterniyondan yerel (bilek düzleminde) yaw ve pitch açılarını (radyan) çıkarır.
+    public func toLocalYawPitch() -> (yaw: Double, pitch: Double) {
+        let q = normalized()
+        // ZYX (yaw-pitch-roll) yerel eksen ayrıştırması
+        let sinP = 2.0 * (q.w * q.x + q.y * q.z)
+        let cosP = 1.0 - 2.0 * (q.x * q.x + q.y * q.y)
+        let pitch = atan2(sinP, cosP)
+
+        let sinY = 2.0 * (q.w * q.z + q.x * q.y)
+        let cosY = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        let yaw = atan2(sinY, cosY)
+        return (yaw: yaw, pitch: pitch)
+    }
+}
+
 /// Normalize edilmiş ekran koordinatı: x ve y [0.0, 1.0] aralığındadır.
 /// (0.5, 0.5) ekranın tam merkezidir.
 public struct NormalizedPoint: Codable, Equatable, Sendable {
@@ -120,6 +172,8 @@ public struct MotionSample: Codable, Equatable, Sendable {
     public var rotationRate: Vector3
     /// Yerçekiminden arındırılmış kullanıcı ivmesi (G).
     public var userAcceleration: Vector3
+    /// Cihaz yönelim kuaterniyonu (opsiyonel; varsa bilek açısına göre çapraz kaymasız nişangâh hesaplanır).
+    public var quaternion: Quaternion?
 
     public init(
         timestamp: Double,
@@ -127,7 +181,8 @@ public struct MotionSample: Codable, Equatable, Sendable {
         roll: Double,
         yaw: Double,
         rotationRate: Vector3,
-        userAcceleration: Vector3
+        userAcceleration: Vector3,
+        quaternion: Quaternion? = nil
     ) {
         self.timestamp = timestamp
         self.pitch = pitch
@@ -135,6 +190,7 @@ public struct MotionSample: Codable, Equatable, Sendable {
         self.yaw = yaw
         self.rotationRate = rotationRate
         self.userAcceleration = userAcceleration
+        self.quaternion = quaternion
     }
 }
 
@@ -153,6 +209,8 @@ public struct WatchPacket: Codable, Equatable, Sendable {
     public var sentTimestamp: Double
     /// Watch üzerinde ölçülen gerçek sensör örnekleme frekansı (Hz).
     public var sensorFrequencyHz: Double
+    /// Watch üzerinde tek sensör örneğinin işlenme süresi (ms).
+    public var sensorProcessingMs: Double?
     /// Normalize edilmiş nişangâh konumu (0...1).
     public var aimPoint: NormalizedPoint?
     /// Jiroskop anlık değeri (tanılama ekranı için).
@@ -165,6 +223,7 @@ public struct WatchPacket: Codable, Equatable, Sendable {
         sequence: UInt64,
         sentTimestamp: Double,
         sensorFrequencyHz: Double = 0,
+        sensorProcessingMs: Double? = nil,
         aimPoint: NormalizedPoint? = nil,
         gyro: Vector3? = nil,
         fireEvent: FireEvent? = nil
@@ -173,6 +232,7 @@ public struct WatchPacket: Codable, Equatable, Sendable {
         self.sequence = sequence
         self.sentTimestamp = sentTimestamp
         self.sensorFrequencyHz = sensorFrequencyHz
+        self.sensorProcessingMs = sensorProcessingMs
         self.aimPoint = aimPoint
         self.gyro = gyro
         self.fireEvent = fireEvent
@@ -212,6 +272,8 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
     public var totalFireCount: Int
     public var falseFireCount: Int
     public var droppedStalePackets: Int
+    public var fps: Double
+    public var sensorProcessingMs: Double
 
     public static let empty = DiagnosticsSnapshot(
         connectionStatus: .disconnected,
@@ -223,7 +285,9 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
         lastFireEvent: nil,
         totalFireCount: 0,
         falseFireCount: 0,
-        droppedStalePackets: 0
+        droppedStalePackets: 0,
+        fps: 0,
+        sensorProcessingMs: 0
     )
 
     public init(
@@ -236,7 +300,9 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
         lastFireEvent: FireEvent?,
         totalFireCount: Int,
         falseFireCount: Int,
-        droppedStalePackets: Int
+        droppedStalePackets: Int,
+        fps: Double = 0,
+        sensorProcessingMs: Double = 0
     ) {
         self.connectionStatus = connectionStatus
         self.sensorFrequencyHz = sensorFrequencyHz
@@ -248,5 +314,7 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
         self.totalFireCount = totalFireCount
         self.falseFireCount = falseFireCount
         self.droppedStalePackets = droppedStalePackets
+        self.fps = fps
+        self.sensorProcessingMs = sensorProcessingMs
     }
 }

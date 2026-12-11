@@ -151,6 +151,10 @@ struct ContentView: View {
             receiver.recordLocalPhoneFire(at: point)
         }
 
+        scene.onFPSUpdate = { fps in
+            receiver.recordFPS(fps)
+        }
+
         receiver.onAimUpdated = { aim in
             scene.updateAim(aim)
         }

@@ -1,48 +1,50 @@
 import Foundation
 
 /// Apple Watch Series 8 uyumlu, sistem jest API'lerine bağımlı olmayan
-/// jiroskop + ivmeölçer tabanlı parmak birleştirme (pinch-tap) ateş algılayıcısı (v0.2.0).
+/// jiroskop + ivmeölçer tabanlı parmak birleştirme (pinch-tap) ateş algılayıcısı (v0.3.0).
 ///
-/// v0.1.0 -> v0.2.0 İyileştirmeleri:
-/// - v0.1.0'daki 0.34 G eşiği gerçek parmak birleştirme darbesi (~0.04–0.14 G) için çok yüksekti.
-/// - Yavaş DC-engelleyici taban filtresi (baselineAlpha = 0.08) ile mikro-darbe enerjisi korunur.
-/// - Yanlış ateşlemeyi önlemek için:
-///   1) Maksimum bilek dönüş hızı (maxGyroMagnitudeRadPerSec) sınırı,
-///   2) Darbe / jiroskop oranı (minImpulseToGyroRatio) filtresi (hızlı nişan çevirmeyi eler),
-///   3) Kısa darbe süresi / art arda çift tetikleme önleyici cooldown,
-///   4) 20-tekrarlı kullanıcı kalibrasyon profili desteği eklendi.
+/// v0.2.0 -> v0.3.0 İyileştirmeleri:
+/// - 3-örnek kayan pencere yükselme (windowRise) kontrolü: 100 Hz'de 20–30 ms'ye yayılan
+///   parmak birleştirme darbelerinin tek adımlık jerk yüzünden kaçırılmasını önler.
+/// - Taptic Engine titreşim bastırma penceresi (`notifyHapticTriggered`):
+///   Ateş titreşiminin sensöre yansıyıp tekrar ateşlemeye yol açmasını engeller.
+/// - Yeniden kurulum (re-arm hysteresis) + optimize kısa cooldown (0.22 sn):
+///   Çift ateşlemeyi önlerken hızlı ardışık ateşlemelere izin verir.
 public struct PinchFireDetector: Sendable {
     public struct Configuration: Codable, Equatable, Sendable {
         /// High-pass ivme darbesi eşiği (G).
         public var impulseThresholdG: Double
-        /// Ardışık örnekler arası ivme sıçraması (jerk) minimum eşiği (G/örnek).
+        /// Kısa penceredeki (son 3 örnek) minimumdan tepeye çıkış eşiği (G).
         public var jerkThresholdG: Double
         /// Bu açısal hızın (rad/s) üzerindeki hızlı bilek savurmaları ateş sayılmaz.
         public var maxGyroMagnitudeRadPerSec: Double
         /// Darbe şiddetinin (G) eşzamanlı jiroskop büyüklüğüne (+0.35 taban) minimum oranı.
-        /// Normal bilek dönüşlerinde yüksek gyro + düşük darbe olduğundan yanlış tetiklemeyi bastırır.
         public var minImpulseToGyroRatio: Double
         /// İki ateş arasında minimum bekleme süresi (saniye).
         public var cooldownSeconds: Double
-        /// High-pass taban filtresi katsayısı (düşük değer darbe enerjisini daha iyi korur).
+        /// High-pass taban filtresi katsayısı (düşük değer darbe enerjisini korur).
         public var baselineAlpha: Double
+        /// Apple Watch titreşim geri bildirimi sonrası sensör bastırma penceresi (saniye).
+        public var hapticBlankingSeconds: Double
 
         public static let `default` = Configuration(
-            impulseThresholdG: 0.068,
-            jerkThresholdG: 0.042,
-            maxGyroMagnitudeRadPerSec: 2.6,
-            minImpulseToGyroRatio: 0.045,
-            cooldownSeconds: 0.30,
-            baselineAlpha: 0.08
+            impulseThresholdG: 0.058,
+            jerkThresholdG: 0.036,
+            maxGyroMagnitudeRadPerSec: 2.7,
+            minImpulseToGyroRatio: 0.040,
+            cooldownSeconds: 0.22,
+            baselineAlpha: 0.08,
+            hapticBlankingSeconds: 0.14
         )
 
         public init(
-            impulseThresholdG: Double = 0.068,
-            jerkThresholdG: Double = 0.042,
-            maxGyroMagnitudeRadPerSec: Double = 2.6,
-            minImpulseToGyroRatio: Double = 0.045,
-            cooldownSeconds: Double = 0.30,
-            baselineAlpha: Double = 0.08
+            impulseThresholdG: Double = 0.058,
+            jerkThresholdG: Double = 0.036,
+            maxGyroMagnitudeRadPerSec: Double = 2.7,
+            minImpulseToGyroRatio: Double = 0.040,
+            cooldownSeconds: Double = 0.22,
+            baselineAlpha: Double = 0.08,
+            hapticBlankingSeconds: Double = 0.14
         ) {
             self.impulseThresholdG = impulseThresholdG
             self.jerkThresholdG = jerkThresholdG
@@ -50,6 +52,7 @@ public struct PinchFireDetector: Sendable {
             self.minImpulseToGyroRatio = minImpulseToGyroRatio
             self.cooldownSeconds = cooldownSeconds
             self.baselineAlpha = baselineAlpha
+            self.hapticBlankingSeconds = hapticBlankingSeconds
         }
     }
 
@@ -80,9 +83,11 @@ public struct PinchFireDetector: Sendable {
     public var isEnabled: Bool = true
 
     private var baselineAccel: Vector3 = .zero
-    private var previousHighPassMagnitude: Double = 0
+    private var recentHPMagnitudes: [Double] = []
     private var hasInitialized: Bool = false
     private var lastFireTimestamp: Double = -.greatestFiniteMagnitude
+    private var hapticBlankUntilTimestamp: Double = -.greatestFiniteMagnitude
+    private var needsRearm: Bool = false
 
     public init(config: Configuration = .default, isEnabled: Bool = true) {
         self.config = config
@@ -91,9 +96,18 @@ public struct PinchFireDetector: Sendable {
 
     public mutating func reset() {
         baselineAccel = .zero
-        previousHighPassMagnitude = 0
+        recentHPMagnitudes.removeAll(keepingCapacity: true)
         hasInitialized = false
         lastFireTimestamp = -.greatestFiniteMagnitude
+        hapticBlankUntilTimestamp = -.greatestFiniteMagnitude
+        needsRearm = false
+    }
+
+    /// Saat üzerinde titreşim çalındığında çağrılır; Taptic Engine darbesinin
+    /// sensörü tekrar tetiklemesini kısa bir bastırma penceresiyle önler.
+    public mutating func notifyHapticTriggered(at timestamp: Double, duration: Double? = nil) {
+        let blank = duration ?? config.hapticBlankingSeconds
+        hapticBlankUntilTimestamp = max(hapticBlankUntilTimestamp, timestamp + max(0.0, blank))
     }
 
     /// Sensör örneğini işler ve yalnızca tetiklenen `FireEvent` sonucunu döndürür.
@@ -108,13 +122,29 @@ public struct PinchFireDetector: Sendable {
 
         if !hasInitialized {
             baselineAccel = accel
-            previousHighPassMagnitude = 0
+            recentHPMagnitudes = [0]
             hasInitialized = true
             return SampleMetrics(
                 highPassMagnitudeG: 0,
                 jerkG: 0,
                 gyroMagnitudeRadPerSec: gyroMag,
                 impulseToGyroRatio: 0,
+                fireEvent: nil
+            )
+        }
+
+        // Titreşim bastırma penceresi içindeysek taban çizgisini bozmadan ve tetiklemeden geç.
+        if sample.timestamp < hapticBlankUntilTimestamp {
+            let hp = Vector3(
+                x: accel.x - baselineAccel.x,
+                y: accel.y - baselineAccel.y,
+                z: accel.z - baselineAccel.z
+            ).magnitude
+            return SampleMetrics(
+                highPassMagnitudeG: hp,
+                jerkG: 0,
+                gyroMagnitudeRadPerSec: gyroMag,
+                impulseToGyroRatio: hp / (gyroMag + 0.35),
                 fireEvent: nil
             )
         }
@@ -134,26 +164,36 @@ public struct PinchFireDetector: Sendable {
         )
 
         let hpMag = highPass.magnitude
-        let jerk = hpMag - previousHighPassMagnitude
-        previousHighPassMagnitude = hpMag
+        let minRecent = recentHPMagnitudes.min() ?? 0
+        let windowRise = hpMag - minRecent
+
+        recentHPMagnitudes.append(hpMag)
+        if recentHPMagnitudes.count > 3 {
+            recentHPMagnitudes.removeFirst(recentHPMagnitudes.count - 3)
+        }
+
+        // Yeniden kurulum (hysteresis): darbe eşik değerinin %55'inin altına inince yeniden ateşlenebilir.
+        if needsRearm && hpMag < (config.impulseThresholdG * 0.55) {
+            needsRearm = false
+        }
 
         let ratio = hpMag / (gyroMag + 0.35)
 
         guard isEnabled else {
             return SampleMetrics(
                 highPassMagnitudeG: hpMag,
-                jerkG: jerk,
+                jerkG: windowRise,
                 gyroMagnitudeRadPerSec: gyroMag,
                 impulseToGyroRatio: ratio,
                 fireEvent: nil
             )
         }
 
-        // 1) Cooldown kontrolü (çift tetiklemeyi önler).
-        if (sample.timestamp - lastFireTimestamp) < config.cooldownSeconds {
+        // 1) Cooldown ve re-arm kontrolü (çift ateşlemeyi önler, hızlı ardışık ateşlemeye izin verir).
+        if needsRearm || (sample.timestamp - lastFireTimestamp) < config.cooldownSeconds {
             return SampleMetrics(
                 highPassMagnitudeG: hpMag,
-                jerkG: jerk,
+                jerkG: windowRise,
                 gyroMagnitudeRadPerSec: gyroMag,
                 impulseToGyroRatio: ratio,
                 fireEvent: nil
@@ -164,19 +204,20 @@ public struct PinchFireDetector: Sendable {
         if gyroMag > config.maxGyroMagnitudeRadPerSec {
             return SampleMetrics(
                 highPassMagnitudeG: hpMag,
-                jerkG: jerk,
+                jerkG: windowRise,
                 gyroMagnitudeRadPerSec: gyroMag,
                 impulseToGyroRatio: ratio,
                 fireEvent: nil
             )
         }
 
-        // 3) Darbe / jiroskop oranı + keskin parmak darbesi kontrolü.
+        // 3) Darbe / jiroskop oranı + 3-örnek pencere yükselişi + eşik kontrolü.
         if hpMag >= config.impulseThresholdG
-            && jerk >= config.jerkThresholdG
+            && windowRise >= config.jerkThresholdG
             && ratio >= config.minImpulseToGyroRatio
         {
             lastFireTimestamp = sample.timestamp
+            needsRearm = true
             let event = FireEvent(
                 source: .pinchGesture,
                 timestamp: sample.timestamp,
@@ -184,7 +225,7 @@ public struct PinchFireDetector: Sendable {
             )
             return SampleMetrics(
                 highPassMagnitudeG: hpMag,
-                jerkG: jerk,
+                jerkG: windowRise,
                 gyroMagnitudeRadPerSec: gyroMag,
                 impulseToGyroRatio: ratio,
                 fireEvent: event
@@ -193,7 +234,7 @@ public struct PinchFireDetector: Sendable {
 
         return SampleMetrics(
             highPassMagnitudeG: hpMag,
-            jerkG: jerk,
+            jerkG: windowRise,
             gyroMagnitudeRadPerSec: gyroMag,
             impulseToGyroRatio: ratio,
             fireEvent: nil

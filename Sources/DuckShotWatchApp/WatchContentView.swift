@@ -23,7 +23,7 @@ struct WatchContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                // Dokunarak Ateş Etme düğmesi (korunur + AssistiveTouch odak/dokunma uyumlu)
+                // Dokunarak Ateş Etme düğmesi (korunan manuel seçenek + AssistiveTouch uyumlu)
                 Button {
                     controller.manualTapFire()
                 } label: {
@@ -52,8 +52,11 @@ struct WatchContentView: View {
                 .buttonStyle(.bordered)
                 .tint(.blue)
 
-                // Parmak birleştirme algılama ayarları
+                // Parmak birleştirme ve ateş titreşimi ayarları
                 Toggle("Parmak Ateşi", isOn: $controller.pinchEnabled)
+                    .font(.caption)
+
+                Toggle("Ateş Titreşimi", isOn: $controller.hapticOnFireEnabled)
                     .font(.caption)
 
                 if controller.pinchEnabled {
@@ -75,11 +78,11 @@ struct WatchContentView: View {
                 .pickerStyle(.navigationLink)
                 .font(.caption)
 
-                // 20-tekrarlı Parmak Kalibrasyon Modu
+                // Otomatik 20-tekrarlı Parmak Kalibrasyon Modu
                 Button {
                     showCalibrationSheet = true
                 } label: {
-                    Label("20x Parmak Kalibrasyonu", systemImage: "hand.pinch")
+                    Label("Otomatik Kalibrasyon", systemImage: "hand.pinch")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
                 }
@@ -105,6 +108,11 @@ struct WatchContentView: View {
                     Text(controller.lastFireLabel)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                    if controller.activeCalibrationProfile != nil {
+                        Text("Kalibrasyon profili kayıtlı")
+                            .font(.caption2)
+                            .foregroundStyle(.purple)
+                    }
                     if controller.isRecordingCSV {
                         Text("Kayıt: \(controller.recordedSampleCount) örnek")
                             .font(.caption2.monospacedDigit())
@@ -145,7 +153,7 @@ struct WatchContentView: View {
     }
 }
 
-/// 20 tekrarlı parmak birleştirme + normal bilek hareketi karşılaştırmalı kalibrasyon ekranı.
+/// Elle düğmeye basma zorunluluğu olmayan tam otomatik 20-tekrarlı parmak kalibrasyonu ekranı.
 private struct PinchCalibrationWatchView: View {
     @ObservedObject var controller: MotionController
     @Environment(\.dismiss) private var dismiss
@@ -155,9 +163,9 @@ private struct PinchCalibrationWatchView: View {
             VStack(spacing: 8) {
                 switch controller.calibrationPhase {
                 case .idle:
-                    Text("Parmak Kalibrasyonu")
+                    Text("Otomatik Kalibrasyon")
                         .font(.headline)
-                    Text("1) 5 sn normal bilek hareketi\n2) 20 kez parmak birleştirme\nCSV otomatik iPhone'a gönderilir.")
+                    Text("1) 5 sn normal bilek hareketi\n2) 20 parmak birleştirme otomatik algılanır\nDüğmeye basmanız gerekmez.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -176,7 +184,7 @@ private struct PinchCalibrationWatchView: View {
                         .multilineTextAlignment(.center)
                     Text("\(controller.calibrationNormalSecondsLeft) sn")
                         .font(.title2.monospacedDigit().weight(.bold))
-                    Text("Nişan alır gibi bileğinizi hareket ettirin, parmak birleştirmeyin.")
+                    Text("Nişan alır gibi hareket edin, parmak birleştirmeyin.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -186,22 +194,18 @@ private struct PinchCalibrationWatchView: View {
                     .font(.caption2)
 
                 case .recordingPinchTrials(let completed, let target):
-                    Text("Aşama 2/2 • \(completed)/\(target)")
+                    Text("Otomatik • \(completed)/\(target)")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.purple)
-                    Text("1 kez parmak birleştirip basın")
-                        .font(.caption2)
+                    ProgressView(value: Double(completed), total: Double(target))
+                        .tint(.green)
+                    Text(controller.calibrationGuidanceText.isEmpty ? "Parmağınızı birleştirin" : controller.calibrationGuidanceText)
+                        .font(.caption2.weight(.semibold))
                         .multilineTextAlignment(.center)
-                    Button {
-                        controller.recordNextPinchTrial()
-                    } label: {
-                        Text("Deneme \(completed + 1)/\(target) Kaydet")
-                            .font(.footnote.weight(.bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
+                        .foregroundStyle(.green)
+                    Text("Algılanan: \(controller.calibrationAutoDetectedCount) • Zayıf: \(controller.calibrationMissedCount)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
                     Button("İptal", role: .destructive) {
                         controller.cancelPinchCalibration()
                     }
@@ -216,7 +220,8 @@ private struct PinchCalibrationWatchView: View {
                         .multilineTextAlignment(.center)
                     Text(
                         String(
-                            format: "Normal P95: %.3fG\nParmak P25: %.3fG\nYeni Eşik: %.3fG",
+                            format: "Algılanan: %d/20\nNormal P95: %.3fG\nParmak P25: %.3fG\nYeni Eşik: %.3fG",
+                            profile.autoDetectedCount,
                             profile.normalWristP95ImpulseG,
                             profile.pinchP25ImpulseG,
                             profile.recommendedConfig.impulseThresholdG

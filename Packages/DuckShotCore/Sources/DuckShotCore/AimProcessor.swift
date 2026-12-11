@@ -1,24 +1,25 @@
 import Foundation
 
-/// Apple Watch bilek açılarını ve açısal hızlarını yumuşatılmış,
-/// titreme filtreli ve kalibre edilebilir ekran nişangâh konumuna dönüştürür.
+/// Apple Watch bilek açılarını ve kuaterniyon yönelimini çapraz kayma olmadan,
+/// hıza duyarlı adaptif yumuşatma ve titreme filtresiyle ekran nişangâh konumuna dönüştürür.
 public struct AimProcessor: Sendable {
     public var settings: AimSettings
 
-    /// Kalibrasyon referans açıları (radyan).
+    /// Kalibrasyon referans yönelimleri.
     private var referenceYaw: Double = 0
     private var referencePitch: Double = 0
+    private var referenceRoll: Double = 0
+    private var referenceQuaternion: Quaternion?
     private var isCalibrated: Bool = false
 
-    /// Titreme filtresi (deadzone) için önceki ham açı farkları.
-    private var lastFilteredDeltaYaw: Double = 0
-    private var lastFilteredDeltaPitch: Double = 0
+    /// Titreme filtresi (deadzone) için önceki ham yerel açı farkları.
+    private var lastFilteredLocalYaw: Double = 0
+    private var lastFilteredLocalPitch: Double = 0
 
     /// Yumuşatılmış mevcut nişangâh konumu.
     public private(set) var currentPoint: NormalizedPoint = .center
 
     /// Tam ekran yatay/dikey tarama için referans bilek hareket aralığı (radyan).
-    /// Yaklaşık ±32° yatay, ±24° dikey doğal bilek hareketi tam ekranı kapsar.
     private let baseHorizontalRangeRad: Double = 0.56
     private let baseVerticalRangeRad: Double = 0.42
 
@@ -30,17 +31,20 @@ public struct AimProcessor: Sendable {
     public mutating func calibrate(with sample: MotionSample) {
         referenceYaw = sample.yaw
         referencePitch = sample.pitch
+        referenceRoll = sample.roll
+        referenceQuaternion = sample.quaternion?.normalized()
         isCalibrated = true
-        lastFilteredDeltaYaw = 0
-        lastFilteredDeltaPitch = 0
+        lastFilteredLocalYaw = 0
+        lastFilteredLocalPitch = 0
         currentPoint = .center
     }
 
     /// Kalibrasyonu sıfırlar; bir sonraki sensör örneği otomatik merkez kabul edilir.
     public mutating func resetCalibration() {
         isCalibrated = false
-        lastFilteredDeltaYaw = 0
-        lastFilteredDeltaPitch = 0
+        referenceQuaternion = nil
+        lastFilteredLocalYaw = 0
+        lastFilteredLocalPitch = 0
         currentPoint = .center
     }
 
@@ -52,16 +56,33 @@ public struct AimProcessor: Sendable {
             return currentPoint
         }
 
-        let rawDeltaYaw = Self.wrapAngle(sample.yaw - referenceYaw)
-        let rawDeltaPitch = Self.wrapAngle(sample.pitch - referencePitch)
+        let localDeltaYaw: Double
+        let localDeltaPitch: Double
+
+        if let qRef = referenceQuaternion, let qCur = sample.quaternion {
+            // Göreli kuaterniyon (q_ref^-1 * q_cur): bilek eğik tutulsa dahi
+            // yatay ve dikey eksenler çapraz kaymadan (cross-axis coupling olmadan) ayrışır.
+            let qRel = qRef.conjugated.multiplied(by: qCur.normalized()).normalized()
+            let angles = qRel.toLocalYawPitch()
+            localDeltaYaw = angles.yaw
+            localDeltaPitch = angles.pitch
+        } else {
+            // Euler fallback: bileğin kalibrasyon anındaki roll açısını 2B dönüşle kompanze et.
+            let rawDeltaYaw = Self.wrapAngle(sample.yaw - referenceYaw)
+            let rawDeltaPitch = Self.wrapAngle(sample.pitch - referencePitch)
+            let cosR = cos(referenceRoll)
+            let sinR = sin(referenceRoll)
+            localDeltaYaw = rawDeltaYaw * cosR + rawDeltaPitch * sinR
+            localDeltaPitch = -rawDeltaYaw * sinR + rawDeltaPitch * cosR
+        }
 
         // Titreme filtresi (deadzone): çok küçük bilek titreşimlerini yoksay.
         let deadzone = max(0.0, settings.jitterDeadzone)
-        if abs(rawDeltaYaw - lastFilteredDeltaYaw) > deadzone {
-            lastFilteredDeltaYaw = rawDeltaYaw
+        if abs(localDeltaYaw - lastFilteredLocalYaw) > deadzone {
+            lastFilteredLocalYaw = localDeltaYaw
         }
-        if abs(rawDeltaPitch - lastFilteredDeltaPitch) > deadzone {
-            lastFilteredDeltaPitch = rawDeltaPitch
+        if abs(localDeltaPitch - lastFilteredLocalPitch) > deadzone {
+            lastFilteredLocalPitch = localDeltaPitch
         }
 
         let sensitivity = min(max(settings.sensitivity, 0.3), 3.5)
@@ -70,16 +91,23 @@ public struct AimProcessor: Sendable {
         let horizontalSign: Double = settings.invertHorizontal ? 1.0 : -1.0
         let verticalSign: Double = settings.invertVertical ? -1.0 : 1.0
 
-        let targetX = 0.5 + horizontalSign * (lastFilteredDeltaYaw / baseHorizontalRangeRad) * 0.5 * sensitivity
-        let targetY = 0.5 + verticalSign * (lastFilteredDeltaPitch / baseVerticalRangeRad) * 0.5 * sensitivity
+        let targetX = 0.5 + horizontalSign * (lastFilteredLocalYaw / baseHorizontalRangeRad) * 0.5 * sensitivity
+        let targetY = 0.5 + verticalSign * (lastFilteredLocalPitch / baseVerticalRangeRad) * 0.5 * sensitivity
 
         let clampedTarget = NormalizedPoint(x: targetX, y: targetY).clamped()
 
-        // Üstel hareketli ortalama (EMA) yumuşatma.
-        let alpha = min(max(settings.smoothing, 0.05), 1.0)
+        // Hıza duyarlı adaptif yumuşatma:
+        // - Sabit tutarken titremeyi azaltmak için baseAlpha (settings.smoothing) kullanılır.
+        // - Hızlı hedef geçişlerinde kontrol gecikmesini artırmamak için alpha dinamik yükselir.
+        let dx = clampedTarget.x - currentPoint.x
+        let dy = clampedTarget.y - currentPoint.y
+        let distance = (dx * dx + dy * dy).squareRoot()
+        let baseAlpha = min(max(settings.smoothing, 0.05), 1.0)
+        let adaptiveAlpha = min(1.0, baseAlpha + min(0.55, distance * 2.2))
+
         let smoothed = NormalizedPoint(
-            x: currentPoint.x + alpha * (clampedTarget.x - currentPoint.x),
-            y: currentPoint.y + alpha * (clampedTarget.y - currentPoint.y)
+            x: currentPoint.x + adaptiveAlpha * dx,
+            y: currentPoint.y + adaptiveAlpha * dy
         ).clamped()
 
         currentPoint = smoothed

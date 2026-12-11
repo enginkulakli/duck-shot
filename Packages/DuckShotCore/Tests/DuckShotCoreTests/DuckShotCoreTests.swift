@@ -324,4 +324,217 @@ final class DuckShotCoreTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - v0.3.0 Eksen Ayrıştırma, Çok Örnekli Darbe, Titreşim Bastırma ve Otomatik Kalibrasyon Testleri
+
+    func testAimProcessorRollCompensationPreventsDiagonalDrift() {
+        var processor = AimProcessor(
+            settings: AimSettings(sensitivity: 1.0, smoothing: 1.0, jitterDeadzone: 0.0)
+        )
+        let roll45 = Double.pi / 4.0
+        let ref = MotionSample(
+            timestamp: 1.0, pitch: 0.0, roll: roll45, yaw: 0.0,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        _ = processor.process(ref)
+
+        // Bilek 45° eğik tutulurken dünya ekseninde 45° çapraz görünen hareket
+        // aslında bilek düzleminde saf yatay harekettir -> Y ekseni merkezde kalmalı!
+        let d = 0.20
+        let horizontalInTiltedWrist = MotionSample(
+            timestamp: 1.016,
+            pitch: d * sin(roll45),
+            roll: roll45,
+            yaw: d * cos(roll45),
+            rotationRate: .zero,
+            userAcceleration: .zero
+        )
+        let pt = processor.process(horizontalInTiltedWrist)
+        XCTAssertLessThan(pt.x, 0.40, "Yatay eksende belirgin hareket bekleniyordu")
+        XCTAssertEqual(pt.y, 0.5, accuracy: 0.005, "Dikey eksende çapraz kayma olmamalı")
+    }
+
+    func testAimProcessorQuaternionRelativeRotationSeparatesAxes() {
+        var processor = AimProcessor(
+            settings: AimSettings(sensitivity: 1.0, smoothing: 1.0, jitterDeadzone: 0.0)
+        )
+        // Kalibrasyon anında bilek X etrafında 45° eğik
+        let halfRoll = (Double.pi / 4.0) / 2.0
+        let qRef = Quaternion(x: sin(halfRoll), y: 0, z: 0, w: cos(halfRoll))
+        let ref = MotionSample(
+            timestamp: 1.0, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: .zero, userAcceleration: .zero,
+            quaternion: qRef
+        )
+        _ = processor.process(ref)
+
+        // Referans duruşa göre yerel Z (yaw) etrafında saf -0.25 rad dönüş
+        let halfYaw = -0.25 / 2.0
+        let qLocalYaw = Quaternion(x: 0, y: 0, z: sin(halfYaw), w: cos(halfYaw))
+        let qCur = qRef.multiplied(by: qLocalYaw).normalized()
+
+        let moved = MotionSample(
+            timestamp: 1.016, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: .zero, userAcceleration: .zero,
+            quaternion: qCur
+        )
+        let pt = processor.process(moved)
+        XCTAssertGreaterThan(pt.x, 0.65)
+        XCTAssertEqual(pt.y, 0.5, accuracy: 0.01)
+    }
+
+    func testPinchFireDetectorCatchesMultiSampleRampImpulse() {
+        var detector = PinchFireDetector(config: .default)
+        let s0 = MotionSample(
+            timestamp: 50.00, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        XCTAssertNil(detector.process(s0))
+
+        // 2 örneğe (20 ms) yayılan kademeli parmak darbesi (tek adımlık jerk küçük olsa bile pencere yükselişi yakalamalı)
+        let ramp1 = MotionSample(
+            timestamp: 50.01, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: Vector3(x: 0.1, y: 0.1, z: 0.05),
+            userAcceleration: Vector3(x: 0.032, y: 0.015, z: 0.010)
+        )
+        XCTAssertNil(detector.process(ramp1))
+
+        let ramp2 = MotionSample(
+            timestamp: 50.02, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: Vector3(x: 0.12, y: 0.1, z: 0.05),
+            userAcceleration: Vector3(x: 0.062, y: 0.028, z: 0.020)
+        )
+        XCTAssertNotNil(detector.process(ramp2))
+    }
+
+    func testHapticBlankingPreventsSelfRetriggerAndAllowsRapidFire() {
+        var detector = PinchFireDetector(config: .default)
+        _ = detector.process(
+            MotionSample(timestamp: 60.00, pitch: 0, roll: 0, yaw: 0, rotationRate: .zero, userAcceleration: .zero)
+        )
+
+        // İlk parmak ateşi
+        let firstFire = detector.process(
+            MotionSample(
+                timestamp: 60.01, pitch: 0, roll: 0, yaw: 0,
+                rotationRate: Vector3(x: 0.1, y: 0.1, z: 0.1),
+                userAcceleration: Vector3(x: 0.08, y: 0.04, z: 0.02)
+            )
+        )
+        XCTAssertNotNil(firstFire)
+
+        // Taptic Engine titreşimi tetiklendi
+        detector.notifyHapticTriggered(at: 60.01)
+
+        // Titreşim bastırma penceresi (0.14 sn) içinde gelen güçlü titreşim darbesi ateşlememeli
+        let hapticEcho = detector.process(
+            MotionSample(
+                timestamp: 60.06, pitch: 0, roll: 0, yaw: 0,
+                rotationRate: Vector3(x: 0.05, y: 0.05, z: 0.05),
+                userAcceleration: Vector3(x: 0.25, y: 0.10, z: 0.10)
+            )
+        )
+        XCTAssertNil(hapticEcho)
+
+        // Sinyal tabana dönüp re-arm olsun (0.18 sn)
+        _ = detector.process(
+            MotionSample(timestamp: 60.18, pitch: 0, roll: 0, yaw: 0, rotationRate: .zero, userAcceleration: .zero)
+        )
+
+        // 0.25 sn sonra hızlı ardışık ikinci parmak ateşi başarıyla algılanmalı!
+        let secondFire = detector.process(
+            MotionSample(
+                timestamp: 60.26, pitch: 0, roll: 0, yaw: 0,
+                rotationRate: Vector3(x: 0.1, y: 0.1, z: 0.1),
+                userAcceleration: Vector3(x: 0.085, y: 0.04, z: 0.02)
+            )
+        )
+        XCTAssertNotNil(secondFire)
+    }
+
+    func testAutomaticTwentyTrialCalibrationCompletesAndTracksMissedTrials() {
+        var session = PinchCalibrationSession(targetPinchTrials: 20)
+        session.startNormalWristPhase()
+
+        for _ in 0..<25 {
+            _ = session.processAutomaticSample(
+                metrics: PinchFireDetector.SampleMetrics(
+                    highPassMagnitudeG: 0.018,
+                    jerkG: 0.008,
+                    gyroMagnitudeRadPerSec: 0.9,
+                    impulseToGyroRatio: 0.015,
+                    fireEvent: nil
+                ),
+                at: 100.0
+            )
+        }
+
+        var t = 105.0
+        session.beginPinchTrialsPhase(at: t)
+        var detectedEvents = 0
+        var missedEvents = 0
+        var completedProfile: PinchCalibrationProfile?
+
+        for i in 1...20 {
+            t += 0.80 // Dinlenme süresini geç
+            if i % 5 == 0 {
+                // Her 5. denemede algılanamayan çok zayıf hareket -> zaman aşımıyla yine de kaydedilmeli
+                _ = session.processAutomaticSample(
+                    metrics: PinchFireDetector.SampleMetrics(
+                        highPassMagnitudeG: 0.015,
+                        jerkG: 0.005,
+                        gyroMagnitudeRadPerSec: 0.2,
+                        impulseToGyroRatio: 0.02,
+                        fireEvent: nil
+                    ),
+                    at: t
+                )
+                t += 2.7
+                let ev = session.processAutomaticSample(
+                    metrics: PinchFireDetector.SampleMetrics(
+                        highPassMagnitudeG: 0.014,
+                        jerkG: 0.004,
+                        gyroMagnitudeRadPerSec: 0.2,
+                        impulseToGyroRatio: 0.02,
+                        fireEvent: nil
+                    ),
+                    at: t
+                )
+                switch ev {
+                case .trialRecordedAsMissed:
+                    missedEvents += 1
+                case .completed(let profile):
+                    completedProfile = profile
+                default:
+                    XCTFail("Zaman aşımı veya tamamlanma bekleniyordu: \(ev)")
+                }
+            } else {
+                let ev = session.processAutomaticSample(
+                    metrics: PinchFireDetector.SampleMetrics(
+                        highPassMagnitudeG: 0.09,
+                        jerkG: 0.06,
+                        gyroMagnitudeRadPerSec: 0.25,
+                        impulseToGyroRatio: 0.15,
+                        fireEvent: nil
+                    ),
+                    at: t
+                )
+                switch ev {
+                case .trialAutoDetected:
+                    detectedEvents += 1
+                case .completed(let profile):
+                    completedProfile = profile
+                default:
+                    XCTFail("Otomatik algılama veya tamamlanma bekleniyordu: \(ev)")
+                }
+            }
+        }
+
+        XCTAssertNotNil(completedProfile)
+        XCTAssertEqual(completedProfile?.completedPinchTrials, 20)
+        XCTAssertEqual(completedProfile?.autoDetectedCount, 16)
+        XCTAssertEqual(completedProfile?.missedCount, 4)
+        XCTAssertEqual(detectedEvents, 16)
+        XCTAssertEqual(missedEvents, 3) // 20. deneme .completed döndürür
+    }
 }

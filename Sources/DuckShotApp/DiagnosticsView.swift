@@ -36,6 +36,14 @@ struct DiagnosticsView: View {
                         title: "Elenen Eski Paket Sayısı",
                         value: "\(receiver.diagnostics.droppedStalePackets)"
                     )
+                    metricRow(
+                        title: "Oyun FPS",
+                        value: String(format: "%.1f fps", receiver.diagnostics.fps)
+                    )
+                    metricRow(
+                        title: "Sensör İşleme Süresi (Watch)",
+                        value: String(format: "%.2f ms", receiver.diagnostics.sensorProcessingMs)
+                    )
                 }
 
                 Section("Canlı Jiroskop Değerleri (rad/s)") {
@@ -104,6 +112,10 @@ struct DiagnosticsView: View {
                     if let profile = receiver.latestCalibrationProfile {
                         Text(profile.summaryTR)
                             .font(.footnote)
+                        metricRow(
+                            title: "Otomatik Algılanan / Zayıf",
+                            value: "\(profile.autoDetectedCount) / \(profile.missedCount)"
+                        )
                         metricRow(
                             title: "Normal Bilek P95 Darbe",
                             value: String(format: "%.3f G", profile.normalWristP95ImpulseG)

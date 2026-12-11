@@ -182,12 +182,38 @@ WatchConnectivity (`sendMessageData`) kurulum gerektirmediği ve Apple Watch <->
 
 ---
 
+## v0.3.0 – Kontrol ve Performans İyileştirmesi
+
+### 1. Otomatik 20x Kalibrasyon ve Kalıcı Profil
+- Her parmak birleştirme sonrası yeşil düğmeye elle basma zorunluluğu kaldırıldı.
+- 5 saniyelik normal bilek hareketi ardından 20 tekrar **otomatik algılanır ve kaydedilir**; 20. tekrar tamamlandığında kalibrasyon otomatik biter.
+- Algılanamayan zayıf hareketler 2.6 sn pencere sonunda `pinch_calibration_missed` etiketiyle yine tam sensör verisiyle CSV'ye kaydedilir.
+- Hesaplanan `PinchCalibrationProfile` hem Apple Watch hem iPhone üzerinde `UserDefaults` ile kalıcı olarak saklanır.
+
+### 2. Parmakla Ateşleme ve Titreşim Bastırma
+- 100 Hz'de 2–3 örneğe yayılan parmak darbelerinin kaçırılmasını önlemek için **3-örnek kayan pencere yükselme (`windowRise`)** kontrolü eklendi.
+- **Ateş Titreşimi** Watch arayüzünden açılıp kapatılabilir. Titreşim çalındığında `PinchFireDetector.notifyHapticTriggered` ile **140 ms titreşim bastırma penceresi** uygulanır; Taptic Engine darbesi asla tekrar ateşlemeye yol açmaz, ancak **220 ms cooldown + re-arm** ile hızlı ardışık ateşlemeler engellenmez.
+
+### 3. Performans Optimizasyonu
+- **Kök nedenler giderildi:**
+  - `WatchSessionReceiver.currentAim` alanından `@Published` kaldırıldı; nişangâh güncellemeleri SwiftUI'yı saniyede 60 kez yeniden çizdirmeden doğrudan `GameScene` tamponuna aktarılır.
+  - `diagnostics` SwiftUI yayını 5 Hz (200 ms) ile sınırlandı (bağlantı/ateş olayları anlık).
+  - Watch üzerinde ham ivmeölçer ve jiroskop akışları yalnızca CSV kaydı/kalibrasyon açıkken çalıştırılır (normal oyunda CPU yükü azalır).
+  - Hareket gönderimi ~60 Hz ile tavanlandı; ateş paketleri 0 ms gecikmeyle anlık gönderilmeye devam eder.
+  - `GameScene` içinde canlı **FPS** ve Watch'tan gelen **sensör işleme süresi (ms)** `Tanılama` ekranında gösterilir.
+
+### 4. Nişangâh Eksen Düzeltmesi
+- Bilek eğik (ör. 45° roll) tutulduğunda dünya-eksenli Euler farklarının oluşturduğu çapraz kayma, **göreli kuaterniyon (`q_ref⁻¹ * q_cur`)** ve Euler fallback'te **roll kompanzasyonu** ile giderildi.
+- Sabit tutarken titremeyi azaltıp hızlı dönüşlerde gecikmeyi artırmayan **hıza duyarlı adaptif yumuşatma** eklendi.
+
+---
+
 ## Doğrulama Durumu (Şeffaf Rapor)
 
 - **Linux (Swift 6.4.3) üzerinde doğrulananlar:**
-  - `DuckShotCore` paketi derlendi ve **13/13 birim testi** (v0.2.0 mikro-darbe algılama, jiroskop oranı reddi, CSV dışa aktarımı ve 20-tekrarlı kalibrasyon profili dahil) başarıyla geçti.
-  - Tüm iOS ve watchOS Swift dosyaları (`HapticFeedbackManager.swift` içindeki `makePlayer(with: pattern)` düzeltmesi dahil) `swiftc -parse` sözdizimi kontrolünden 0 hatayla geçti.
-- **Henüz doğrulanmayanlar (macOS + Xcode + gerçek cihaz gerektirir):**
-  - `xcodebuild` ile iOS 17 / watchOS 10 SDK tam derlemesi.
-  - Apple Watch Series 8 üzerinde gerçek 100 Hz / 60 Hz ham sensör kaydı, 20x kalibrasyon ayrım oranı (SNR) ve gerçek bilek üzerinde parmak birleştirme ateşleme güvenilirliği.
-  - AssistiveTouch dolaylı odak/dokunma davranışının gerçek saatte doğrulanması.
+  - `DuckShotCore` paketi derlendi ve **18/18 birim testi** (kuaterniyon/roll eksen ayrıştırma, çok örnekli parmak darbesi, titreşim bastırma + hızlı ardışık ateşleme, otomatik 20x kalibrasyon + algılanamayan deneme kaydı dahil) başarıyla geçti.
+  - Tüm iOS ve watchOS Swift dosyaları `swiftc -parse` sözdizimi kontrolünden 0 hatayla geçti.
+  - `Info.plist` dosyaları, `project.pbxproj` ve `project.yml` sürüm numaraları (`0.3.0` / build `3`) doğrulandı.
+- **Henüz doğrulanmayanlar (macOS + Xcode + gerçek cihazlar gerektirir):**
+  - `xcodebuild` ile iOS 17 / watchOS 10 tam derlemesi.
+  - iPhone 15 Pro + Apple Watch Series 8 üzerinde canlı FPS artışı, çapraz kaymasız nişangâh hissi, otomatik 20x kalibrasyon deneyimi ve Taptic Engine titreşiminin gerçek bilekte tekrar tetikleme yapmadığının doğrulanması.

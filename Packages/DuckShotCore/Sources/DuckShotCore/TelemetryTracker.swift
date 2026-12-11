@@ -32,6 +32,9 @@ public struct TelemetryTracker: Sendable {
         if packet.sensorFrequencyHz > 0 {
             snapshot.sensorFrequencyHz = packet.sensorFrequencyHz
         }
+        if let procMs = packet.sensorProcessingMs {
+            snapshot.sensorProcessingMs = procMs
+        }
         if let gyro = packet.gyro {
             snapshot.latestGyro = gyro
         }
@@ -79,6 +82,11 @@ public struct TelemetryTracker: Sendable {
     public mutating func recordFireEvent(_ event: FireEvent) {
         snapshot.lastFireEvent = event
         snapshot.totalFireCount += 1
+    }
+
+    /// SpriteKit oyun sahnesinden ölçülen canlı FPS değerini kaydeder.
+    public mutating func recordFPS(_ fps: Double) {
+        snapshot.fps = max(0, fps)
     }
 
     /// Kullanıcının "Yanlış Ateşleme" olarak işaretlediği olayı artırır.
