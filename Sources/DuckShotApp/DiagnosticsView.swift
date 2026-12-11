@@ -99,6 +99,70 @@ struct DiagnosticsView: View {
                         .buttonStyle(.bordered)
                     }
                 }
+
+                Section("Parmak Kalibrasyon Özeti (20x)") {
+                    if let profile = receiver.latestCalibrationProfile {
+                        Text(profile.summaryTR)
+                            .font(.footnote)
+                        metricRow(
+                            title: "Normal Bilek P95 Darbe",
+                            value: String(format: "%.3f G", profile.normalWristP95ImpulseG)
+                        )
+                        metricRow(
+                            title: "Parmak Birleştirme P25 / Medyan",
+                            value: String(
+                                format: "%.3f / %.3f G",
+                                profile.pinchP25ImpulseG,
+                                profile.pinchMedianImpulseG
+                            )
+                        )
+                        metricRow(
+                            title: "Ayrım Oranı (SNR)",
+                            value: String(format: "%.2fx", profile.separationRatio)
+                        )
+                        metricRow(
+                            title: "Önerilen Eşik (Darbe / Jerk)",
+                            value: String(
+                                format: "%.3f G / %.3f G",
+                                profile.recommendedConfig.impulseThresholdG,
+                                profile.recommendedConfig.jerkThresholdG
+                            )
+                        )
+                    } else {
+                        Text("Apple Watch üzerinden \"20x Parmak Kalibrasyonu\" tamamlandığında özet burada görünür.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Ham Sensör CSV Kayıtları") {
+                    if receiver.receivedCSVFiles.isEmpty {
+                        Text("Watch'tan aktarılan CSV kaydı henüz yok. Watch uygulamasından \"Ham CSV Kaydet\" veya \"20x Parmak Kalibrasyonu\" kullanın.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(receiver.receivedCSVFiles, id: \.self) { url in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(url.lastPathComponent)
+                                        .font(.caption.monospaced())
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                ShareLink(item: url) {
+                                    Label("Paylaş", systemImage: "square.and.arrow.up")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                        .onDelete { offsets in
+                            for index in offsets {
+                                receiver.deleteCSVFile(receiver.receivedCSVFiles[index])
+                            }
+                        }
+                    }
+                }
             }
             .navigationTitle("Tanılama")
             .toolbar {

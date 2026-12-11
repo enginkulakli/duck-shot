@@ -207,4 +207,121 @@ final class DuckShotCoreTests: XCTestCase {
         }
         XCTAssertFalse(engine.mascotTaunt.isVisible)
     }
+
+    // MARK: - v0.2.0 Micro-Impulse, CSV Recording & 20-Trial Calibration Tests
+
+    func testPinchFireDetectorTriggersOnRealisticMicroImpulse() {
+        var detector = PinchFireDetector(config: .default)
+        let s0 = MotionSample(
+            timestamp: 30.0, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        XCTAssertNil(detector.process(s0))
+
+        // Gerçek Apple Watch Series 8 parmak birleştirme aralığında (~0.09G) darbe
+        let pinch = MotionSample(
+            timestamp: 30.01, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: Vector3(x: 0.25, y: 0.15, z: 0.10),
+            userAcceleration: Vector3(x: 0.075, y: 0.045, z: 0.030)
+        )
+        let metrics = detector.processWithMetrics(pinch)
+        XCTAssertNotNil(metrics.fireEvent)
+        XCTAssertGreaterThanOrEqual(metrics.highPassMagnitudeG, 0.068)
+    }
+
+    func testPinchFireDetectorRejectsHighGyroLowRatioMovement() {
+        var detector = PinchFireDetector(config: .default)
+        let s0 = MotionSample(
+            timestamp: 40.0, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: .zero, userAcceleration: .zero
+        )
+        _ = detector.process(s0)
+
+        // Orta düzey ivme ama yüksek bilek dönüş hızı (nişan çevirme) -> oran düşük olduğu için reddedilmeli
+        let aimTurn = MotionSample(
+            timestamp: 40.01, pitch: 0, roll: 0, yaw: 0,
+            rotationRate: Vector3(x: 1.8, y: 1.2, z: 0.5),
+            userAcceleration: Vector3(x: 0.06, y: 0.03, z: 0.02)
+        )
+        XCTAssertNil(detector.process(aimTurn))
+    }
+
+    func testSensorDataRecorderExportsValidCSV() {
+        var recorder = SensorDataRecorder(maxRecords: 100)
+        recorder.start(at: 1000.0)
+        recorder.append(
+            timestamp: 1000.01,
+            label: .pinchCalibration,
+            trialIndex: 3,
+            targetRateHz: 100,
+            rawAccelerometer: Vector3(x: 0.1, y: -0.2, z: -0.98),
+            userAcceleration: Vector3(x: 0.08, y: 0.02, z: 0.01),
+            rawGyroscope: Vector3(x: 0.11, y: 0.22, z: 0.33),
+            rotationRate: Vector3(x: 0.10, y: 0.20, z: 0.30),
+            pitch: 0.12,
+            roll: -0.05,
+            yaw: 0.40,
+            highPassMagnitudeG: 0.082,
+            jerkG: 0.061,
+            detectorFired: true
+        )
+        recorder.stop()
+
+        let csv = recorder.exportCSV()
+        let lines = csv.split(separator: "\n")
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertTrue(lines[0].hasPrefix("timestamp,elapsed_s,label,trial_index,target_hz,raw_acc_x"))
+        XCTAssertTrue(lines[1].contains("pinch_calibration,3,100"))
+        XCTAssertTrue(lines[1].hasSuffix(",1"))
+    }
+
+    func testTwentyTrialPinchCalibrationComputesSeparatedProfile() throws {
+        var session = PinchCalibrationSession(targetPinchTrials: 20)
+        session.startNormalWristPhase()
+
+        // Normal bilek hareketleri: düşük darbe (~0.025 G)
+        for i in 0..<40 {
+            let amp = 0.015 + Double(i % 5) * 0.004
+            session.ingest(
+                metrics: PinchFireDetector.SampleMetrics(
+                    highPassMagnitudeG: amp,
+                    jerkG: amp * 0.5,
+                    gyroMagnitudeRadPerSec: 1.2,
+                    impulseToGyroRatio: 0.015,
+                    fireEvent: nil
+                )
+            )
+        }
+
+        // 20 adet parmak birleştirme denemesi (~0.095 G)
+        session.beginPinchTrialsPhase()
+        for trial in 1...20 {
+            let peak = 0.085 + Double(trial % 4) * 0.01
+            session.ingest(
+                metrics: PinchFireDetector.SampleMetrics(
+                    highPassMagnitudeG: peak,
+                    jerkG: peak * 0.7,
+                    gyroMagnitudeRadPerSec: 0.3,
+                    impulseToGyroRatio: 0.15,
+                    fireEvent: nil
+                )
+            )
+            let phase = session.commitCurrentPinchTrial()
+            if trial < 20 {
+                XCTAssertEqual(phase, .recordingPinchTrials(completed: trial, target: 20))
+            } else if case .completed(let profile) = phase {
+                XCTAssertEqual(profile.completedPinchTrials, 20)
+                XCTAssertGreaterThan(profile.separationRatio, 2.0)
+                XCTAssertGreaterThan(profile.recommendedConfig.impulseThresholdG, profile.normalWristP95ImpulseG)
+                XCTAssertLessThan(profile.recommendedConfig.impulseThresholdG, profile.pinchP25ImpulseG)
+
+                // Codec round-trip doğrulaması
+                let encoded = try PacketCodec.encodeCalibrationProfile(profile)
+                let decoded = try PacketCodec.decodeCalibrationProfile(from: encoded)
+                XCTAssertEqual(decoded, profile)
+            } else {
+                XCTFail("20. denemede kalibrasyon tamamlanmalıydı")
+            }
+        }
+    }
 }
