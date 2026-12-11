@@ -1,34 +1,58 @@
 import SpriteKit
+import os
 import DuckShotCore
 
-/// Yatay iPhone ekranı için 60 FPS optimize edilmiş, özgün çizgi film tarzı SpriteKit oyun sahnesi (v0.4.0).
+/// Yatay iPhone ekranı için kararlı 60 FPS hedefli, asenkron Texture Atlas tabanlı
+/// SpriteKit oyun sahnesi (v0.4.1).
 ///
-/// Performans mimarisi:
-/// - `CartoonAssetFactory` üzerinden ön yüklenmiş `SKTexture` ve `SKSpriteNode` kullanımı
-///   (CPU CGPath tessellation yapan `SKShapeNode` kaldırıldı).
-/// - Efekt düğümleri (tüy, vurulma parıltısı, ıskalama halkası, puan etiketi) önceden oluşturulan
-///   **nesne havuzlarından (object pools)** yeniden kullanılır -> atış anında sıfır bellek tahsisi.
-/// - Sensör güncellemeleri `NSLock` tamponu ile çizim döngüsünden ayrılır.
+/// v0.4.0 -> v0.4.1 Kritik Performans Düzeltmeleri:
+/// - Açılışta ana iş parçacığını bloke eden senkron doku çizimi kaldırıldı:
+///   `CartoonAssetFactory.shared.preloadAsync` önceden hazırlanmış `CartoonSprites.spriteatlas`
+///   atlasını asenkron olarak ön yükler.
+/// - `didChangeSize(_:)` artık hiçbir düğümü silip yeniden yaratmaz ve yeni bitmap çizmez;
+///   yalnızca mevcut çevre sprite'larının konum ve boyutunu günceller.
+/// - `os_unfair_lock` + `trylock` ile render döngüsü asla kilit beklemez.
+/// - `syncDucks()` içinde her karede yapılan `Set<UUID>` heap tahsisi kaldırıldı.
+/// - Canlı FPS, ortalama kare süresi, en kötü kare süresi (ms) ve >20 ms FrameDrop signpost ölçülür.
 final class GameScene: SKScene {
     var onHUDUpdate: ((Int, Int, Int) -> Void)?
     var onPhoneTapFire: ((NormalizedPoint) -> Void)?
-    var onFPSUpdate: ((Double) -> Void)?
+    var onFrameMetricsUpdate: ((Double, Double, Double) -> Void)?
+    var onStartupCompleted: ((Double, Bool) -> Void)?
 
-    private let assets = CartoonAssetFactory.shared
+    private var assets: CartoonAssetBundle?
     private var engine = GameEngine()
     private let haptics = HapticFeedbackManager()
 
     private var aimAssistEnabled: Bool = AimSettings.default.aimAssistEnabled
     private var aimAssistStrength: Double = AimSettings.default.aimAssistStrength
 
+    // Çevre sprite referansları (bir kez yaratılır, didChangeSize'da yalnızca yerleşimi güncellenir)
+    private var isSceneBuilt: Bool = false
+    private var lastLayoutSize: CGSize = .zero
+    private var skyNode: SKSpriteNode?
+    private var sunNode: SKSpriteNode?
+    private var hillsNode: SKSpriteNode?
+    private var oakNode: SKSpriteNode?
+    private var pineRightNode: SKSpriteNode?
+    private var pineBackNode: SKSpriteNode?
+    private var grassNode: SKSpriteNode?
+    private var clouds: [SKSpriteNode] = []
+
+    // Dinamik oyun düğümleri + sıfır-tahsisli kimlik tamponu
     private var duckNodes: [UUID: SKSpriteNode] = [:]
     private var duckVariants: [UUID: Int] = [:]
-    private var crosshairSprite = SKSpriteNode()
+    private var activeDuckIDsBuffer: Set<UUID> = []
+    private var staleDuckIDsBuffer: [UUID] = []
+    private var duckFlapActions: [SKAction] = []
+    private var fallSpinAction: SKAction?
+
+    private var crosshairSprite: SKSpriteNode?
     private var crosshairLocked: Bool = false
 
-    private var mascotContainer = SKNode()
-    private var mascotBubbleLabel = SKLabelNode(fontNamed: "AvenirNext-Heavy")
-    private var clouds: [SKSpriteNode] = []
+    private var mascotContainer: SKNode?
+    private var mascotBubbleLabel: SKLabelNode?
+    private var mascotShown = false
 
     // Nesne havuzları (sıfır runtime node tahsisi / donma önleme)
     private var featherPool: [SKSpriteNode] = []
@@ -37,15 +61,18 @@ final class GameScene: SKScene {
     private var scoreLabelPool: [SKLabelNode] = []
     private var poolsInitialized = false
 
-    private var lastUpdateTime: TimeInterval = 0
+    // Non-blocking sensör tamponu (os_unfair_lock + trylock -> render thread asla bloke olmaz)
+    private var aimUnfairLock = os_unfair_lock()
+    private var pendingAim: NormalizedPoint?
     private var rawAim: NormalizedPoint = .center
     private var displayedAim: NormalizedPoint = .center
-    private let aimLock = NSLock()
-    private var pendingAim: NormalizedPoint?
-    private var mascotShown = false
 
+    // Kare zamanlaması & açılış telemetrisi
+    private var lastUpdateTime: TimeInterval = 0
     private var fpsFrameCount: Int = 0
     private var fpsWindowStart: TimeInterval = 0
+    private var worstFrameTimeInWindowMs: Double = 0
+    private var hasReportedStartup: Bool = false
 
     override func didMove(to view: SKView) {
         scaleMode = .resizeFill
@@ -54,19 +81,63 @@ final class GameScene: SKScene {
         view.preferredFramesPerSecond = 60
 
         backgroundColor = SKColor(red: 0.34, green: 0.70, blue: 0.96, alpha: 1.0)
-        setupPoolsIfNeeded()
-        rebuildEnvironment()
-        setupCrosshair()
-        setupOriginalMascot()
+        activeDuckIDsBuffer.reserveCapacity(8)
+        staleDuckIDsBuffer.reserveCapacity(8)
         publishHUD()
+
+        if let ready = CartoonAssetFactory.shared.readyBundle {
+            applyAssetsAndBuildIfNeeded(ready)
+        } else {
+            CartoonAssetFactory.shared.preloadAsync { [weak self] bundle in
+                self?.applyAssetsAndBuildIfNeeded(bundle)
+            }
+        }
     }
 
     override func didChangeSize(_ oldSize: CGSize) {
         super.didChangeSize(oldSize)
         guard size.width > 0, size.height > 0 else { return }
-        rebuildEnvironment()
+        guard abs(size.width - lastLayoutSize.width) > 2 || abs(size.height - lastLayoutSize.height) > 2 else {
+            return
+        }
+        guard isSceneBuilt else { return }
+        layoutEnvironment()
         positionCrosshair(at: displayedAim)
         positionMascot(visible: mascotShown, animated: false)
+    }
+
+    private func applyAssetsAndBuildIfNeeded(_ bundle: CartoonAssetBundle) {
+        guard !isSceneBuilt else { return }
+        let signpost = PerformanceProfiler.shared.beginSceneSetup()
+
+        assets = bundle
+        duckFlapActions = bundle.duckFlyFrames.map { frames in
+            SKAction.repeatForever(
+                SKAction.animate(with: frames, timePerFrame: 0.085, resize: false, restore: false)
+            )
+        }
+        fallSpinAction = SKAction.sequence([
+            SKAction.scale(to: 1.22, duration: 0.06),
+            SKAction.scale(to: 0.95, duration: 0.06),
+            SKAction.repeatForever(SKAction.rotate(byAngle: .pi * 2.2, duration: 0.42))
+        ])
+
+        setupPoolsIfNeeded(with: bundle)
+        buildEnvironmentOnce(with: bundle)
+        setupCrosshair(with: bundle)
+        setupOriginalMascot(with: bundle)
+        isSceneBuilt = true
+        layoutEnvironment()
+        positionCrosshair(at: displayedAim)
+        positionMascot(visible: mascotShown, animated: false)
+
+        PerformanceProfiler.shared.endSceneSetup(signpost)
+
+        if !hasReportedStartup {
+            hasReportedStartup = true
+            let startupMs = PerformanceProfiler.shared.elapsedSinceLaunchMs()
+            onStartupCompleted?(startupMs, bundle.loadedFromAtlas)
+        }
     }
 
     /// iPhone ayarlarındaki hedef yardımı tercihini sahneye uygular.
@@ -78,17 +149,17 @@ final class GameScene: SKScene {
     /// Apple Watch'tan gelen güncel nişangâh konumunu çizim döngüsünü kilitlemeden tampona yazar.
     func updateAim(_ point: NormalizedPoint) {
         let clamped = point.clamped()
-        aimLock.lock()
+        os_unfair_lock_lock(&aimUnfairLock)
         pendingAim = clamped
-        aimLock.unlock()
+        os_unfair_lock_unlock(&aimUnfairLock)
     }
 
     /// Apple Watch veya iPhone dokunmasından gelen ateş olayını işler.
     func handleFire(at point: NormalizedPoint) {
         let clamped = point.clamped()
-        aimLock.lock()
+        os_unfair_lock_lock(&aimUnfairLock)
         pendingAim = nil
-        aimLock.unlock()
+        os_unfair_lock_unlock(&aimUnfairLock)
 
         rawAim = clamped
         let assistResult = engine.assistedAim(
@@ -104,21 +175,20 @@ final class GameScene: SKScene {
         let outcome = engine.fire(at: displayedAim)
         switch outcome {
         case .hit(let duckID, let points, let pos):
+            PerformanceProfiler.shared.emitFireEvent(isHit: true)
             haptics.playHit()
             let scenePos = scenePoint(from: pos)
             spawnHitBurst(at: scenePos, points: points)
-            if let sprite = duckNodes[duckID] {
+            if let sprite = duckNodes[duckID], let bundle = assets {
                 let variant = duckVariants[duckID] ?? 0
                 sprite.removeAction(forKey: "flap")
-                sprite.texture = assets.duckHitTextures[variant % assets.duckHitTextures.count]
-                let stunAndFall = SKAction.sequence([
-                    SKAction.scale(to: 1.22, duration: 0.06),
-                    SKAction.scale(to: 0.95, duration: 0.06),
-                    SKAction.repeatForever(SKAction.rotate(byAngle: .pi * 2.2, duration: 0.42))
-                ])
-                sprite.run(stunAndFall, withKey: "fallSpin")
+                sprite.texture = bundle.duckHitTextures[variant % bundle.duckHitTextures.count]
+                if let spin = fallSpinAction {
+                    sprite.run(spin, withKey: "fallSpin")
+                }
             }
         case .miss(let aimPos, let tauntMessage):
+            PerformanceProfiler.shared.emitFireEvent(isHit: false)
             haptics.playMiss()
             spawnMissRing(at: scenePoint(from: aimPos))
             showMascot(message: tauntMessage)
@@ -134,8 +204,8 @@ final class GameScene: SKScene {
             node.removeAllActions()
             node.removeFromParent()
         }
-        duckNodes.removeAll()
-        duckVariants.removeAll()
+        duckNodes.removeAll(keepingCapacity: true)
+        duckVariants.removeAll(keepingCapacity: true)
         mascotShown = false
         positionMascot(visible: false, animated: false)
         publishHUD()
@@ -159,55 +229,67 @@ final class GameScene: SKScene {
         let dt = currentTime - lastUpdateTime
         lastUpdateTime = currentTime
 
-        // 1) Sensör tamponunu kare başına en fazla 1 kez oku.
-        aimLock.lock()
-        let nextAim = pendingAim
-        pendingAim = nil
-        aimLock.unlock()
-        if let nextAim {
-            rawAim = nextAim
+        // Kare süresi ve >20 ms kasma (FrameDrop) izleme.
+        let frameMs = dt * 1000.0
+        if frameMs > worstFrameTimeInWindowMs {
+            worstFrameTimeInWindowMs = frameMs
+        }
+        if frameMs > 20.0 && fpsFrameCount > 3 {
+            PerformanceProfiler.shared.emitFrameDrop(frameTimeMs: frameMs)
         }
 
-        // 2) Oyun fiziğini ve ördek konumlarını güncelle.
-        engine.update(deltaTime: dt)
-        syncDucks()
-        updateClouds(dt: dt)
+        // 1) Non-blocking trylock ile sensör tamponunu oku (render thread asla beklemez).
+        if os_unfair_lock_trylock(&aimUnfairLock) {
+            if let nextAim = pendingAim {
+                rawAim = nextAim
+                pendingAim = nil
+            }
+            os_unfair_lock_unlock(&aimUnfairLock)
+        }
 
-        // 3) Hafif hedef yardımı + nişangâh konumlandırma.
-        let assist = engine.assistedAim(
-            for: rawAim,
-            enabled: aimAssistEnabled,
-            strength: aimAssistStrength
-        )
-        displayedAim = assist.point
-        positionCrosshair(at: displayedAim)
-        updateCrosshairVisual(locked: assist.lockedDuckID != nil)
+        // 2) Sahne henüz asenkron ön yükleniyorsa hafifçe yalnızca FPS ölç.
+        if isSceneBuilt {
+            engine.update(deltaTime: dt)
+            syncDucks()
+            updateClouds(dt: dt)
 
-        // 4) Canlı FPS ölçümü (saniyede 1 kez raporlanır).
+            let assist = engine.assistedAim(
+                for: rawAim,
+                enabled: aimAssistEnabled,
+                strength: aimAssistStrength
+            )
+            displayedAim = assist.point
+            positionCrosshair(at: displayedAim)
+            updateCrosshairVisual(locked: assist.lockedDuckID != nil)
+
+            if mascotShown && !engine.mascotTaunt.isVisible {
+                mascotShown = false
+                positionMascot(visible: false, animated: true)
+            }
+        }
+
+        // 3) Canlı FPS ve kare süresi raporlaması (saniyede 1 kez).
         fpsFrameCount += 1
         let fpsElapsed = currentTime - fpsWindowStart
         if fpsElapsed >= 1.0 {
             let measuredFPS = Double(fpsFrameCount) / fpsElapsed
+            let avgFrameMs = (fpsElapsed / Double(max(1, fpsFrameCount))) * 1000.0
+            let worstMs = worstFrameTimeInWindowMs
             fpsFrameCount = 0
             fpsWindowStart = currentTime
-            onFPSUpdate?(measuredFPS)
-        }
-
-        // 5) Maskot süresi dolduğunda çimenlerin arkasına geri indir.
-        if mascotShown && !engine.mascotTaunt.isVisible {
-            mascotShown = false
-            positionMascot(visible: false, animated: true)
+            worstFrameTimeInWindowMs = 0
+            onFrameMetricsUpdate?(measuredFPS, avgFrameMs, worstMs)
         }
     }
 
     // MARK: - Nesne Havuzları (60 FPS Sıfır Tahsis)
 
-    private func setupPoolsIfNeeded() {
+    private func setupPoolsIfNeeded(with bundle: CartoonAssetBundle) {
         guard !poolsInitialized else { return }
         poolsInitialized = true
 
         for _ in 0..<24 {
-            let feather = SKSpriteNode(texture: assets.featherTexture, size: CGSize(width: 16, height: 8))
+            let feather = SKSpriteNode(texture: bundle.featherTexture, size: CGSize(width: 16, height: 8))
             feather.zPosition = 42
             feather.isHidden = true
             addChild(feather)
@@ -215,7 +297,7 @@ final class GameScene: SKScene {
         }
 
         for _ in 0..<6 {
-            let burst = SKSpriteNode(texture: assets.hitBurstTexture, size: CGSize(width: 54, height: 54))
+            let burst = SKSpriteNode(texture: bundle.hitBurstTexture, size: CGSize(width: 54, height: 54))
             burst.zPosition = 44
             burst.isHidden = true
             addChild(burst)
@@ -223,7 +305,7 @@ final class GameScene: SKScene {
         }
 
         for _ in 0..<8 {
-            let ring = SKSpriteNode(texture: assets.missRingTexture, size: CGSize(width: 30, height: 30))
+            let ring = SKSpriteNode(texture: bundle.missRingTexture, size: CGSize(width: 30, height: 30))
             ring.zPosition = 40
             ring.isHidden = true
             addChild(ring)
@@ -241,89 +323,92 @@ final class GameScene: SKScene {
         }
     }
 
-    // MARK: - Çizgi Film Sahne Katmanları (Ön Yüklenmiş Sprite Dokuları)
+    // MARK: - Tek Seferlik Çevre Kurulumu ve Sıfır-Maliyetli Yeniden Yerleşim
 
-    private func rebuildEnvironment() {
-        children
-            .filter { $0.name == "envLayer" }
-            .forEach { $0.removeFromParent() }
-        clouds.removeAll()
-
-        guard size.width > 0, size.height > 0 else { return }
-
-        // 1) Gradyan gökyüzü
-        let sky = SKSpriteNode(texture: assets.skyTexture, size: size)
-        sky.name = "envLayer"
-        sky.position = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+    private func buildEnvironmentOnce(with bundle: CartoonAssetBundle) {
+        let sky = SKSpriteNode(texture: bundle.skyTexture)
         sky.zPosition = -30
         addChild(sky)
+        skyNode = sky
 
-        // 2) Sıcak çizgi film güneşi
-        let sunSize = min(size.width, size.height) * 0.28
-        let sun = SKSpriteNode(texture: assets.sunTexture, size: CGSize(width: sunSize, height: sunSize))
-        sun.name = "envLayer"
-        sun.position = CGPoint(x: size.width * 0.87, y: size.height * 0.81)
+        let sun = SKSpriteNode(texture: bundle.sunTexture)
         sun.zPosition = -22
         addChild(sun)
+        sunNode = sun
 
-        // 3) Hareketli kabarık çizgi film bulutları
+        clouds.removeAll(keepingCapacity: true)
         for i in 0..<4 {
-            let tex = assets.cloudTextures[i % assets.cloudTextures.count]
+            let tex = bundle.cloudTextures[i % bundle.cloudTextures.count]
             let w: CGFloat = (i % 2 == 0) ? 112 : 88
             let h: CGFloat = (i % 2 == 0) ? 56 : 46
             let cloud = SKSpriteNode(texture: tex, size: CGSize(width: w, height: h))
-            cloud.name = "envLayer"
-            cloud.position = CGPoint(
-                x: size.width * (0.14 + CGFloat(i) * 0.25),
-                y: size.height * (0.68 + CGFloat(i % 2) * 0.14)
-            )
             cloud.zPosition = -16
             addChild(cloud)
             clouds.append(cloud)
         }
 
-        let grassHeight = size.height * CGFloat(engine.grassLineY)
-
-        // 4) Uzak dağlar ve yumuşak tepeler
-        let hillsH = max(grassHeight * 1.9, 130)
-        let hillsTex = assets.makeHillsBackdropTexture(width: size.width, height: hillsH)
-        let hills = SKSpriteNode(texture: hillsTex, size: CGSize(width: size.width, height: hillsH))
-        hills.name = "envLayer"
+        let hills = SKSpriteNode(texture: bundle.hillsTexture)
         hills.anchorPoint = CGPoint(x: 0.5, y: 0.0)
-        hills.position = CGPoint(x: size.width * 0.5, y: grassHeight * 0.48)
         hills.zPosition = -10
         addChild(hills)
+        hillsNode = hills
 
-        // 5) Çizgi film ağaçları (sol meşe + sağ çamlar)
-        let oak = SKSpriteNode(texture: assets.oakTreeTexture, size: CGSize(width: 112, height: 138))
-        oak.name = "envLayer"
+        let oak = SKSpriteNode(texture: bundle.oakTreeTexture, size: CGSize(width: 112, height: 138))
         oak.anchorPoint = CGPoint(x: 0.5, y: 0.0)
-        oak.position = CGPoint(x: size.width * 0.11, y: grassHeight * 0.72)
         oak.zPosition = -4
         addChild(oak)
+        oakNode = oak
 
-        let pineRight = SKSpriteNode(texture: assets.pineTreeTexture, size: CGSize(width: 82, height: 124))
-        pineRight.name = "envLayer"
+        let pineRight = SKSpriteNode(texture: bundle.pineTreeTexture, size: CGSize(width: 82, height: 124))
         pineRight.anchorPoint = CGPoint(x: 0.5, y: 0.0)
-        pineRight.position = CGPoint(x: size.width * 0.89, y: grassHeight * 0.74)
         pineRight.zPosition = -4
         addChild(pineRight)
+        pineRightNode = pineRight
 
-        let pineBack = SKSpriteNode(texture: assets.pineTreeTexture, size: CGSize(width: 62, height: 94))
-        pineBack.name = "envLayer"
+        let pineBack = SKSpriteNode(texture: bundle.pineTreeTexture, size: CGSize(width: 62, height: 94))
         pineBack.anchorPoint = CGPoint(x: 0.5, y: 0.0)
-        pineBack.position = CGPoint(x: size.width * 0.82, y: grassHeight * 0.80)
         pineBack.zPosition = -6
         addChild(pineBack)
+        pineBackNode = pineBack
 
-        // 6) Ön çimenlik katmanı (kır çiçekleri + çimen bıçakları; düşen ördek ve tilki arkasından geçer)
-        let grassTex = assets.makeGrassForegroundTexture(width: size.width, height: grassHeight + 16)
-        let grass = SKSpriteNode(texture: grassTex, size: CGSize(width: size.width, height: grassHeight + 16))
-        grass.name = "envLayer"
+        let grass = SKSpriteNode(texture: bundle.grassTexture)
         grass.anchorPoint = CGPoint(x: 0.5, y: 0.0)
-        grass.position = CGPoint(x: size.width * 0.5, y: 0)
         grass.zPosition = 20
         addChild(grass)
+        grassNode = grass
+    }
+
+    /// Mevcut çevre sprite'larını yalnızca yeniden boyutlandırır/konumlandırır (0 doku çizimi, 0 node tahsisi).
+    private func layoutEnvironment() {
+        guard size.width > 0, size.height > 0 else { return }
+        lastLayoutSize = size
+
+        skyNode?.size = size
+        skyNode?.position = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+
+        let sunDim = min(size.width, size.height) * 0.28
+        sunNode?.size = CGSize(width: sunDim, height: sunDim)
+        sunNode?.position = CGPoint(x: size.width * 0.87, y: size.height * 0.81)
+
+        for (i, cloud) in clouds.enumerated() {
+            cloud.position = CGPoint(
+                x: size.width * (0.14 + CGFloat(i) * 0.25),
+                y: size.height * (0.68 + CGFloat(i % 2) * 0.14)
+            )
+        }
+
+        let grassHeight = size.height * CGFloat(engine.grassLineY)
+
+        let hillsH = max(grassHeight * 1.9, 130)
+        hillsNode?.size = CGSize(width: size.width, height: hillsH)
+        hillsNode?.position = CGPoint(x: size.width * 0.5, y: grassHeight * 0.48)
+
+        oakNode?.position = CGPoint(x: size.width * 0.11, y: grassHeight * 0.72)
+        pineRightNode?.position = CGPoint(x: size.width * 0.89, y: grassHeight * 0.74)
+        pineBackNode?.position = CGPoint(x: size.width * 0.82, y: grassHeight * 0.80)
+
+        grassNode?.size = CGSize(width: size.width, height: grassHeight + 16)
+        grassNode?.position = CGPoint(x: size.width * 0.5, y: 0)
     }
 
     private func updateClouds(dt: TimeInterval) {
@@ -336,15 +421,25 @@ final class GameScene: SKScene {
         }
     }
 
-    // MARK: - Özgün Çizgi Film Ördekleri (4 Karelik Akıcı Kanat Animasyonu)
+    // MARK: - Özgün Çizgi Film Ördekleri (Sıfır Kare İçi Tahsis)
 
     private func syncDucks() {
-        let activeIDs = Set(engine.ducks.map(\.id))
+        guard let bundle = assets else { return }
 
-        for (id, node) in duckNodes where !activeIDs.contains(id) {
-            node.removeAllActions()
-            node.removeFromParent()
-            duckNodes.removeValue(forKey: id)
+        activeDuckIDsBuffer.removeAll(keepingCapacity: true)
+        for duck in engine.ducks {
+            activeDuckIDsBuffer.insert(duck.id)
+        }
+
+        staleDuckIDsBuffer.removeAll(keepingCapacity: true)
+        for id in duckNodes.keys where !activeDuckIDsBuffer.contains(id) {
+            staleDuckIDsBuffer.append(id)
+        }
+        for id in staleDuckIDsBuffer {
+            if let node = duckNodes.removeValue(forKey: id) {
+                node.removeAllActions()
+                node.removeFromParent()
+            }
             duckVariants.removeValue(forKey: id)
         }
 
@@ -353,14 +448,13 @@ final class GameScene: SKScene {
             if let existing = duckNodes[duck.id] {
                 sprite = existing
             } else {
-                let variant = duck.colorVariant % assets.duckFlyFrames.count
-                let frames = assets.duckFlyFrames[variant]
+                let variant = duck.colorVariant % bundle.duckFlyFrames.count
+                let frames = bundle.duckFlyFrames[variant]
                 let created = SKSpriteNode(texture: frames[0], size: CGSize(width: 74, height: 58))
                 created.zPosition = 10
-                let flapAction = SKAction.repeatForever(
-                    SKAction.animate(with: frames, timePerFrame: 0.085, resize: false, restore: false)
-                )
-                created.run(flapAction, withKey: "flap")
+                if variant < duckFlapActions.count {
+                    created.run(duckFlapActions[variant], withKey: "flap")
+                }
                 addChild(created)
                 duckNodes[duck.id] = created
                 duckVariants[duck.id] = variant
@@ -371,7 +465,6 @@ final class GameScene: SKScene {
             if duck.state == .flying {
                 let facingRight: CGFloat = duck.velocityX >= 0 ? 1.0 : -1.0
                 sprite.xScale = facingRight
-                // Hafif doğal uçuş eğimi (yukarı çıkarken burnu kalkar)
                 let tilt = CGFloat(min(max(duck.velocityY * 1.1, -0.25), 0.25))
                 sprite.zRotation = tilt * facingRight
             }
@@ -380,74 +473,77 @@ final class GameScene: SKScene {
 
     // MARK: - Modern Taktik Çizgi Film Nişangâh
 
-    private func setupCrosshair() {
-        crosshairSprite.removeFromParent()
-        crosshairSprite = SKSpriteNode(texture: assets.crosshairNormalTexture, size: CGSize(width: 58, height: 58))
-        crosshairSprite.zPosition = 50
+    private func setupCrosshair(with bundle: CartoonAssetBundle) {
+        crosshairSprite?.removeFromParent()
+        let sprite = SKSpriteNode(texture: bundle.crosshairNormalTexture, size: CGSize(width: 58, height: 58))
+        sprite.zPosition = 50
         crosshairLocked = false
-        addChild(crosshairSprite)
-        positionCrosshair(at: displayedAim)
+        addChild(sprite)
+        crosshairSprite = sprite
     }
 
     private func positionCrosshair(at point: NormalizedPoint) {
-        crosshairSprite.position = scenePoint(from: point)
+        crosshairSprite?.position = scenePoint(from: point)
     }
 
     private func updateCrosshairVisual(locked: Bool) {
-        guard crosshairLocked != locked else { return }
+        guard crosshairLocked != locked, let sprite = crosshairSprite, let bundle = assets else { return }
         crosshairLocked = locked
-        crosshairSprite.texture = locked ? assets.crosshairLockedTexture : assets.crosshairNormalTexture
+        sprite.texture = locked ? bundle.crosshairLockedTexture : bundle.crosshairNormalTexture
         let targetScale: CGFloat = locked ? 1.10 : 1.0
-        crosshairSprite.run(SKAction.scale(to: targetScale, duration: 0.08), withKey: "lockScale")
+        sprite.run(SKAction.scale(to: targetScale, duration: 0.08), withKey: "lockScale")
     }
 
     private func animateCrosshairShot() {
-        crosshairSprite.removeAction(forKey: "shotPulse")
+        guard let sprite = crosshairSprite else { return }
+        sprite.removeAction(forKey: "shotPulse")
         let pulse = SKAction.sequence([
             SKAction.scale(to: 1.32, duration: 0.045),
             SKAction.scale(to: crosshairLocked ? 1.10 : 1.0, duration: 0.085)
         ])
-        crosshairSprite.run(pulse, withKey: "shotPulse")
+        sprite.run(pulse, withKey: "shotPulse")
     }
 
     // MARK: - Geliştirilmiş Özgün "Kıkırdayan Tilki" Maskotu
 
-    private func setupOriginalMascot() {
-        mascotContainer.removeFromParent()
-        mascotContainer = SKNode()
-        mascotContainer.zPosition = 15 // Çimenliğin (20) hemen arkasından yükselir.
+    private func setupOriginalMascot(with bundle: CartoonAssetBundle) {
+        mascotContainer?.removeFromParent()
+        let container = SKNode()
+        container.zPosition = 15
 
-        let foxSprite = SKSpriteNode(texture: assets.foxMascotTexture, size: CGSize(width: 102, height: 105))
+        let foxSprite = SKSpriteNode(texture: bundle.foxMascotTexture, size: CGSize(width: 102, height: 105))
         foxSprite.position = CGPoint(x: 0, y: 0)
-        mascotContainer.addChild(foxSprite)
+        container.addChild(foxSprite)
 
-        let bubbleSprite = SKSpriteNode(texture: assets.speechBubbleTexture, size: CGSize(width: 196, height: 44))
+        let bubbleSprite = SKSpriteNode(texture: bundle.speechBubbleTexture, size: CGSize(width: 196, height: 44))
         bubbleSprite.position = CGPoint(x: 0, y: 74)
-        mascotContainer.addChild(bubbleSprite)
+        container.addChild(bubbleSprite)
 
-        mascotBubbleLabel = SKLabelNode(fontNamed: "AvenirNext-Heavy")
-        mascotBubbleLabel.fontSize = 13.5
-        mascotBubbleLabel.fontColor = SKColor(red: 0.14, green: 0.16, blue: 0.20, alpha: 1.0)
-        mascotBubbleLabel.verticalAlignmentMode = .center
-        mascotBubbleLabel.position = CGPoint(x: 0, y: 77)
-        mascotContainer.addChild(mascotBubbleLabel)
+        let label = SKLabelNode(fontNamed: "AvenirNext-Heavy")
+        label.fontSize = 13.5
+        label.fontColor = SKColor(red: 0.14, green: 0.16, blue: 0.20, alpha: 1.0)
+        label.verticalAlignmentMode = .center
+        label.position = CGPoint(x: 0, y: 77)
+        container.addChild(label)
 
-        addChild(mascotContainer)
-        positionMascot(visible: false, animated: false)
+        addChild(container)
+        mascotContainer = container
+        mascotBubbleLabel = label
     }
 
     private func showMascot(message: String) {
-        mascotBubbleLabel.text = message
+        mascotBubbleLabel?.text = message
         mascotShown = true
         positionMascot(visible: true, animated: true)
     }
 
     private func positionMascot(visible: Bool, animated: Bool) {
+        guard let container = mascotContainer else { return }
         let grassY = size.height * CGFloat(engine.grassLineY)
         let targetX = size.width * 0.5
         let targetY = visible ? (grassY + 34) : (grassY - 72)
 
-        mascotContainer.removeAllActions()
+        container.removeAllActions()
         if animated {
             let move = SKAction.move(to: CGPoint(x: targetX, y: targetY), duration: 0.18)
             move.timingMode = .easeOut
@@ -463,20 +559,19 @@ final class GameScene: SKScene {
                     ]),
                     SKAction.rotate(byAngle: 0.08, duration: 0.08)
                 ])
-                mascotContainer.run(SKAction.sequence([move, SKAction.repeat(chuckle, count: 2)]))
+                container.run(SKAction.sequence([move, SKAction.repeat(chuckle, count: 2)]))
             } else {
-                mascotContainer.run(SKAction.group([move, SKAction.rotate(toAngle: 0, duration: 0.15)]))
+                container.run(SKAction.group([move, SKAction.rotate(toAngle: 0, duration: 0.15)]))
             }
         } else {
-            mascotContainer.position = CGPoint(x: targetX, y: targetY)
-            mascotContainer.zRotation = 0
+            container.position = CGPoint(x: targetX, y: targetY)
+            container.zRotation = 0
         }
     }
 
     // MARK: - Havuzlu Görsel Efektler (Sıfır Allocation)
 
     private func spawnHitBurst(at point: CGPoint, points: Int) {
-        // 1) Çizgi film yıldız parıltısı (havuzdan)
         if let burst = hitBurstPool.first(where: { $0.isHidden }) {
             burst.removeAllActions()
             burst.position = point
@@ -493,7 +588,6 @@ final class GameScene: SKScene {
             ]))
         }
 
-        // 2) Puan etiketi (havuzdan)
         if let label = scoreLabelPool.first(where: { $0.isHidden }) {
             label.removeAllActions()
             label.text = "+\(points)"
@@ -511,7 +605,6 @@ final class GameScene: SKScene {
             ]))
         }
 
-        // 3) 6 adet tüy parçacığı (havuzdan)
         var spawned = 0
         for feather in featherPool where feather.isHidden {
             feather.removeAllActions()

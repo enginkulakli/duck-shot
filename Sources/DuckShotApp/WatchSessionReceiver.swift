@@ -2,10 +2,14 @@ import Foundation
 import WatchConnectivity
 import DuckShotCore
 
-/// iPhone tarafındaki WatchConnectivity alıcısı.
-/// Apple Watch'tan gelen gerçek zamanlı nişangâh ve ateş paketlerini işler,
-/// eski paketleri eler, gecikme/frekans telemetrisini tutar ve kopmalarda
-/// oturumu otomatik olarak yeniden bağlar.
+/// iPhone tarafındaki WatchConnectivity alıcısı (v0.4.1 performans optimizasyonlu).
+///
+/// v0.4.0 -> v0.4.1 Düzeltmeleri:
+/// - `reconnectTimer` artık bağlıyken her 2 saniyede bir gereksiz `sendSettingsToWatch`
+///   göndermiyor; ayarlar yalnızca `.connected` durumuna ilk geçişte veya kullanıcı değiştirdiğinde gider.
+/// - Hareket paketleri ana iş parçacığına uğramadan doğrudan `GameScene` non-blocking tamponuna akar.
+/// - `diagnostics` yayını yalnızca değer gerçekten değiştiğinde (ve en fazla 4 Hz) ana thread'e gider.
+/// - Canlı CPU/bellek ölçümü yalnızca Tanılama ekranı açıkken 1 Hz çalışır (oyunda sıfır yük).
 final class WatchSessionReceiver: NSObject, ObservableObject {
     @Published private(set) var diagnostics: DiagnosticsSnapshot = .empty
     @Published private(set) var latestCalibrationProfile: PinchCalibrationProfile?
@@ -30,10 +34,13 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
     private static let savedSettingsKey = "com.duckshot.ios.aimSettings.v4"
 
     private var telemetry = TelemetryTracker(maxPacketAgeSeconds: 0.25)
-    private let stateQueue = DispatchQueue(label: "com.duckshot.ios.telemetryQueue", qos: .userInteractive)
+    private var lastPublishedSnapshot: DiagnosticsSnapshot = .empty
+    private var lastKnownStatus: ConnectionStatus = .disconnected
+    private let stateQueue = DispatchQueue(label: "com.duckshot.ios.telemetryQueue", qos: .utility)
     private var lastDiagnosticsPublishTime: Double = 0
-    private let diagnosticsPublishInterval: Double = 0.20
+    private let diagnosticsPublishInterval: Double = 0.25
     private var reconnectTimer: Timer?
+    private var systemMetricsTimer: Timer?
 
     override init() {
         super.init()
@@ -45,20 +52,68 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
            let saved = try? PacketCodec.decodeCalibrationProfile(from: data) {
             self.latestCalibrationProfile = saved
         }
-        loadSavedCSVFiles()
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.telemetry.recordStartup(
+                durationMs: 0,
+                fromAtlas: false,
+                buildConfiguration: PerformanceProfiler.buildConfigurationName
+            )
+            self.publishSnapshot(force: true)
+        }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.loadSavedCSVFiles()
+        }
         activateSession()
         startReconnectMonitor()
     }
 
     deinit {
         reconnectTimer?.invalidate()
+        systemMetricsTimer?.invalidate()
     }
 
-    func recordFPS(_ fps: Double) {
+    func recordFrameMetrics(fps: Double, frameTimeMs: Double, worstFrameTimeMs: Double) {
         stateQueue.async { [weak self] in
             guard let self else { return }
-            self.telemetry.recordFPS(fps)
+            self.telemetry.recordFPS(fps, frameTimeMs: frameTimeMs, worstFrameTimeMs: worstFrameTimeMs)
             self.publishSnapshot(force: false)
+        }
+    }
+
+    func recordStartup(durationMs: Double, fromAtlas: Bool) {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.telemetry.recordStartup(
+                durationMs: durationMs,
+                fromAtlas: fromAtlas,
+                buildConfiguration: PerformanceProfiler.buildConfigurationName
+            )
+            self.publishSnapshot(force: true)
+        }
+    }
+
+    /// Canlı CPU (%) ve bellek (MB) ölçümünü yalnızca Tanılama ekranı açıkken etkinleştirir.
+    func setSystemMetricsMonitoringEnabled(_ enabled: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.systemMetricsTimer?.invalidate()
+            self.systemMetricsTimer = nil
+            guard enabled else { return }
+
+            let sampleNow: () -> Void = { [weak self] in
+                guard let self else { return }
+                self.stateQueue.async {
+                    let cpu = PerformanceProfiler.shared.currentCPUUsagePercent()
+                    let mem = PerformanceProfiler.shared.currentMemoryUsageMB()
+                    self.telemetry.recordSystemMetrics(cpuPercent: cpu, memoryMB: mem)
+                    self.publishSnapshot(force: true)
+                }
+            }
+            sampleNow()
+            self.systemMetricsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+                sampleNow()
+            }
         }
     }
 
@@ -109,7 +164,7 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
         stateQueue.async { [weak self] in
             guard let self else { return }
             self.telemetry.recordFireEvent(event)
-            self.publishSnapshot()
+            self.publishSnapshot(force: true)
         }
     }
 
@@ -124,7 +179,7 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
 
     private func startReconnectMonitor() {
         DispatchQueue.main.async { [weak self] in
-            self?.reconnectTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.reconnectTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
                 guard let self, WCSession.isSupported() else { return }
                 let session = WCSession.default
                 if session.activationState != .activated {
@@ -136,17 +191,27 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
     }
 
     private func refreshStatus(for session: WCSession) {
+        let newStatus: ConnectionStatus
         if !session.isPaired {
-            updateConnectionStatus(.notPaired)
+            newStatus = .notPaired
         } else if !session.isWatchAppInstalled {
-            updateConnectionStatus(.watchAppNotInstalled)
+            newStatus = .watchAppNotInstalled
         } else if session.activationState == .activated && session.isReachable {
-            updateConnectionStatus(.connected)
-            sendSettingsToWatch(aimSettings)
+            newStatus = .connected
         } else if session.activationState == .activated {
-            updateConnectionStatus(.reconnecting)
+            newStatus = .reconnecting
         } else {
-            updateConnectionStatus(.disconnected)
+            newStatus = .disconnected
+        }
+
+        let becameConnected = (newStatus == .connected && lastKnownStatus != .connected)
+        if newStatus != lastKnownStatus {
+            lastKnownStatus = newStatus
+            updateConnectionStatus(newStatus)
+        }
+        // Ayarları her 2 saniyede bir değil, yalnızca yeni bağlanıldığında 1 kez gönder!
+        if becameConnected {
+            sendSettingsToWatch(aimSettings)
         }
     }
 
@@ -154,13 +219,19 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
         stateQueue.async { [weak self] in
             guard let self else { return }
             self.telemetry.setConnectionStatus(status)
-            self.publishSnapshot()
+            self.publishSnapshot(force: true)
         }
     }
 
     private func handleIncomingData(_ data: Data) {
         guard let packet = try? PacketCodec.decodePacket(from: data) else { return }
         let now = Date().timeIntervalSince1970
+
+        // Hızlı yol: Hareket paketini stateQueue/MainThread beklemeden doğrudan SpriteKit tamponuna yaz.
+        if packet.kind == .motion, let aim = packet.aimPoint {
+            currentAim = aim
+            onAimUpdated?(aim)
+        }
 
         stateQueue.async { [weak self] in
             guard let self else { return }
@@ -171,11 +242,7 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
 
             switch packet.kind {
             case .motion:
-                if let aim = packet.aimPoint {
-                    self.currentAim = aim
-                    // Nişangâh doğrudan SpriteKit sahnesine aktarılır (SwiftUI yeniden çizilmez).
-                    self.onAimUpdated?(aim)
-                }
+                break
             case .fire:
                 let aim = packet.aimPoint ?? self.currentAim
                 self.currentAim = aim
@@ -201,8 +268,12 @@ final class WatchSessionReceiver: NSObject, ObservableObject {
         if !force && (now - lastDiagnosticsPublishTime) < diagnosticsPublishInterval {
             return
         }
-        lastDiagnosticsPublishTime = now
         let snap = telemetry.snapshot
+        if !force && snap == lastPublishedSnapshot {
+            return
+        }
+        lastDiagnosticsPublishTime = now
+        lastPublishedSnapshot = snap
         DispatchQueue.main.async { [weak self] in
             self?.diagnostics = snap
         }
@@ -215,12 +286,13 @@ extension WatchSessionReceiver: WCSessionDelegate {
     }
 
     func sessionDidBecomeInactive(_ session: WCSession) {
+        lastKnownStatus = .reconnecting
         updateConnectionStatus(.reconnecting)
     }
 
     func sessionDidDeactivate(_ session: WCSession) {
+        lastKnownStatus = .reconnecting
         updateConnectionStatus(.reconnecting)
-        // Bağlantı koptuğunda veya saat değiştiğinde otomatik yeniden etkinleştir.
         session.activate()
     }
 

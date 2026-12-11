@@ -669,4 +669,38 @@ final class DuckShotCoreTests: XCTestCase {
         XCTAssertEqual(decoded.aimPoint?.y ?? 0, 0.4375, accuracy: 0.0001)
         XCTAssertEqual(decoded.gyro?.y ?? 0, -0.5, accuracy: 0.0001)
     }
+
+    func testTelemetryPerformanceMetricsAndSlidingWindow() {
+        var tracker = TelemetryTracker(maxPacketAgeSeconds: 0.25)
+        tracker.recordStartup(durationMs: 145.0, fromAtlas: true, buildConfiguration: "Release (-O)")
+        tracker.recordFPS(59.8, frameTimeMs: 16.7, worstFrameTimeMs: 18.2)
+        tracker.recordSystemMetrics(cpuPercent: 18.5, memoryMB: 42.3)
+
+        // 120 adet paketle O(1) kayan pencerenin doğru sıklık hesapladığını doğrula
+        var t = 1000.0
+        for seq in UInt64(1)...120 {
+            let pkt = WatchPacket(
+                kind: .motion,
+                sequence: seq,
+                sentTimestamp: t,
+                sensorFrequencyHz: 100.0,
+                sensorProcessingMs: 0.12,
+                aimPoint: .center
+            )
+            XCTAssertTrue(tracker.recordIncomingPacket(pkt, receivedAt: t + 0.01))
+            t += 1.0 / 60.0
+        }
+
+        let snap = tracker.snapshot
+        XCTAssertEqual(snap.startupDurationMs, 145.0, accuracy: 0.01)
+        XCTAssertTrue(snap.assetsLoadedFromAtlas)
+        XCTAssertEqual(snap.buildConfiguration, "Release (-O)")
+        XCTAssertEqual(snap.fps, 59.8, accuracy: 0.01)
+        XCTAssertEqual(snap.frameTimeMs, 16.7, accuracy: 0.01)
+        XCTAssertEqual(snap.worstFrameTimeMs, 18.2, accuracy: 0.01)
+        XCTAssertEqual(snap.cpuUsagePercent, 18.5, accuracy: 0.01)
+        XCTAssertEqual(snap.memoryUsageMB, 42.3, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(snap.transmissionFrequencyHz, 58.0)
+        XCTAssertLessThanOrEqual(snap.transmissionFrequencyHz, 62.0)
+    }
 }

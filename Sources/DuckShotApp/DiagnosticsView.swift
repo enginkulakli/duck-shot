@@ -1,15 +1,69 @@
 import SwiftUI
 import DuckShotCore
 
-/// Gerçek zamanlı bağlantı, sensör, gecikme, jiroskop, ateş hareketi ve
-/// yanlış ateşleme tanılama ekranı.
+/// Gerçek zamanlı bağlantı, sensör, performans (açılış, FPS, kare süresi, CPU, bellek),
+/// jiroskop, ateş hareketi ve yanlış ateşleme tanılama ekranı (v0.4.1).
 struct DiagnosticsView: View {
     @ObservedObject var receiver: WatchSessionReceiver
     @Environment(\.dismiss) private var dismiss
 
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
+
     var body: some View {
         NavigationStack {
             List {
+                Section("Performans ve Bellek (v0.4.1)") {
+                    metricRow(
+                        title: "Derleme Modu",
+                        value: receiver.diagnostics.buildConfiguration.isEmpty
+                            ? PerformanceProfiler.buildConfigurationName
+                            : receiver.diagnostics.buildConfiguration,
+                        color: isDebugBuild ? .orange : .green
+                    )
+                    if isDebugBuild {
+                        Text("Debug (-Onone) derlemesi Swift optimizasyonlarını kapatır ve gerçek cihazda FPS'yi düşürebilir. Kesin 60 FPS ölçümü için Xcode'da Release veya Product → Profile (⌘I) kullanın.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    metricRow(
+                        title: "Açılış Süresi",
+                        value: receiver.diagnostics.startupDurationMs > 0
+                            ? String(format: "%.0f ms", receiver.diagnostics.startupDurationMs)
+                            : "Ölçülüyor..."
+                    )
+                    metricRow(
+                        title: "Görsel Kaynağı",
+                        value: receiver.diagnostics.assetsLoadedFromAtlas ? "Texture Atlas (Ön Yüklemeli)" : "Yedek Önbellek",
+                        color: receiver.diagnostics.assetsLoadedFromAtlas ? .green : .orange
+                    )
+                    metricRow(
+                        title: "Oyun FPS",
+                        value: String(format: "%.1f fps", receiver.diagnostics.fps),
+                        color: receiver.diagnostics.fps >= 55 ? .green : (receiver.diagnostics.fps >= 30 ? .orange : .red)
+                    )
+                    metricRow(
+                        title: "Kare Süresi (Ort / En Kötü)",
+                        value: String(
+                            format: "%.1f ms / %.1f ms",
+                            receiver.diagnostics.frameTimeMs,
+                            receiver.diagnostics.worstFrameTimeMs
+                        ),
+                        color: receiver.diagnostics.worstFrameTimeMs > 20 ? .orange : .primary
+                    )
+                    metricRow(
+                        title: "Uygulama CPU Kullanımı",
+                        value: String(format: "%.1f%%", receiver.diagnostics.cpuUsagePercent)
+                    )
+                    metricRow(
+                        title: "Fiziksel Bellek (phys_footprint)",
+                        value: String(format: "%.1f MB", receiver.diagnostics.memoryUsageMB)
+                    )
+                }
+
                 Section("Bağlantı ve Frekans") {
                     metricRow(
                         title: "Bağlantı Durumu",
@@ -18,7 +72,7 @@ struct DiagnosticsView: View {
                     )
                     metricRow(
                         title: "Sensör Frekansı (Watch)",
-                        value: String(format: "%.1f Hz (Hedef: 60 Hz)", receiver.diagnostics.sensorFrequencyHz)
+                        value: String(format: "%.1f Hz", receiver.diagnostics.sensorFrequencyHz)
                     )
                     metricRow(
                         title: "Veri Aktarım Frekansı",
@@ -35,10 +89,6 @@ struct DiagnosticsView: View {
                     metricRow(
                         title: "Elenen Eski Paket Sayısı",
                         value: "\(receiver.diagnostics.droppedStalePackets)"
-                    )
-                    metricRow(
-                        title: "Oyun FPS",
-                        value: String(format: "%.1f fps", receiver.diagnostics.fps)
                     )
                     metricRow(
                         title: "Sensör İşleme Süresi (Watch)",
@@ -64,7 +114,7 @@ struct DiagnosticsView: View {
                         if fire.source == .pinchGesture {
                             metricRow(
                                 title: "Darbe Şiddeti",
-                                value: String(format: "%.2f G", fire.impulseStrength)
+                                value: String(format: "%.3f G", fire.impulseStrength)
                             )
                         }
                         metricRow(
@@ -141,7 +191,7 @@ struct DiagnosticsView: View {
                             )
                         )
                     } else {
-                        Text("Apple Watch üzerinden \"20x Parmak Kalibrasyonu\" tamamlandığında özet burada görünür.")
+                        Text("Apple Watch üzerinden \"Otomatik Kalibrasyon\" tamamlandığında özet burada görünür.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -149,7 +199,7 @@ struct DiagnosticsView: View {
 
                 Section("Ham Sensör CSV Kayıtları") {
                     if receiver.receivedCSVFiles.isEmpty {
-                        Text("Watch'tan aktarılan CSV kaydı henüz yok. Watch uygulamasından \"Ham CSV Kaydet\" veya \"20x Parmak Kalibrasyonu\" kullanın.")
+                        Text("Watch'tan aktarılan CSV kaydı henüz yok. Watch uygulamasından \"Ham CSV Kaydet\" veya \"Otomatik Kalibrasyon\" kullanın.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     } else {
@@ -184,7 +234,21 @@ struct DiagnosticsView: View {
                     }
                 }
             }
+            .onAppear {
+                receiver.setSystemMetricsMonitoringEnabled(true)
+            }
+            .onDisappear {
+                receiver.setSystemMetricsMonitoringEnabled(false)
+            }
         }
+    }
+
+    private var isDebugBuild: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
     }
 
     private func metricRow(title: String, value: String, color: Color = .primary) -> some View {
@@ -210,9 +274,7 @@ struct DiagnosticsView: View {
 
     private func formattedTime(_ epoch: Double) -> String {
         let date = Date(timeIntervalSince1970: epoch)
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss.SSS"
-        return formatter.string(from: date)
+        return Self.timeFormatter.string(from: date)
     }
 
     private var statusColor: Color {

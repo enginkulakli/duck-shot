@@ -242,13 +242,44 @@ WatchConnectivity (`sendMessageData`) kurulum gerektirmediği ve Apple Watch <->
 
 ---
 
+## v0.4.1 – Kritik Performans Düzeltmesi
+
+### 1. v0.3.0 -> v0.4.0 Performans Karşılaştırması ve Tespit Edilen Kök Nedenler
+1. **Açılışta Ana İş Parçacığı Blokajı (1 FPS donmanın ana sebebi):**
+   - `ContentView`'daki `@State private var scene = { GameScene(...) }()` başlatıcısı `GameScene` içinde `CartoonAssetFactory.shared` (`init()`'te **25+ `@2x` CoreGraphics bitmap senkron çizimi**) ve `HapticFeedbackManager()` (`CHHapticEngine.start()` senkron IPC) çağırarak ana iş parçacığını yüzlerce ms bloke ediyordu.
+2. **`didChangeSize` ile Tekrar Eden Dev Bitmap Üretimi:**
+   - `GameScene.didMove(to:)` ve 1 kare sonraki `didChangeSize(_:)` her çağrıldığında 1704×360 px tepe ve 1704×220 px çiçekli çimen bitmap'leri ana thread'de sıfırdan çizilip GPU'ya yükleniyordu.
+3. **SwiftUI `SpriteView` 5 Hz Yeniden Değerlendirmesi ve 2 sn Settings Spam:**
+   - `ContentView` doğrudan `receiver.diagnostics`'ı gözlemlediği için her 200 ms'de bir `SpriteView` içeren tüm görünüm ağacı yeniden değerlendiriliyordu.
+   - `WatchSessionReceiver.reconnectTimer` zaten bağlıyken bile her 2 saniyede bir `sendSettingsToWatch(aimSettings)` göndererek WatchConnectivity kanalında periyodik takılma yaratıyordu.
+4. **Ateş Anında CoreHaptics Senkron Başlatma & Kare İçi Tahsisler:**
+   - `HapticFeedbackManager` her atışta yeni `CHHapticPattern` + `makePlayer` + `try engine.start()` çalıştırıyordu.
+   - `GameScene.syncDucks()` her karede yeni `Set<UUID>` heap tahsisi yapıyor ve `NSLock.lock()` render thread'ini bekletebiliyordu.
+
+### 2. Yapılan Düzeltmeler
+- **Önceden Hazırlanmış Texture Atlas (`CartoonSprites.spriteatlas` + `CartoonAssetFactory`):** 30 çizgi film görseli derleme zamanında paketlenen `Assets.xcassets/CartoonSprites.spriteatlas` (toplam ~676 KB) içine alındı; `SKTextureAtlas.preload` ile **asenkron** ön yüklenir, çalışma anında hiçbir bitmap tekrar çizilmez.
+- **Sıfır Yeniden Çizimli `GameScene`:** Çevre sprite'ları 1 kez kurulur; `didChangeSize` yalnızca mevcut sprite'ların konum/boyutunu günceller. `os_unfair_lock_trylock` ile render thread asla kilit beklemez; `syncDucks()` sıfır tahsisli tampon kullanır.
+- **İzole SwiftUI Mimarisi (`ContentView`):** `GameSceneHolder` sahneyi kesin olarak 1 kez oluşturur; `GameCanvasView` (`Equatable`) `SpriteView`'ı HUD/telemetri yayınlarından tamamen izole eder.
+- **Arka Plan CoreHaptics (`HapticFeedbackManager`):** Motor ve `hitPlayer`/`missPlayer` arka plan kuyruğunda 1 kez ön-oluşturulur.
+- **WatchConnectivity Optimizasyonu (`WatchSessionReceiver` + `TelemetryTracker`):** 2 sn settings spam kaldırıldı, hareket paketleri ana thread'e uğramadan doğrudan sahneye akar, `TelemetryTracker` O(1) amortize pencereye geçirildi.
+- **Performans Tanılama & Instruments Hazırlığı (`PerformanceProfiler` + `DiagnosticsView`):** Açılış süresi (ms), FPS, ortalama/en kötü kare süresi (ms), canlı CPU (%) ve fiziksel bellek (`phys_footprint` MB) izleme + `OSSignposter` işaretleri (`AtlasPreload`, `SceneSetup`, `FireEvent`, `FrameDrop`) eklendi.
+
+### 3. Debug vs Release Derleme Farkı ve Xcode Instruments Ölçüm Rehberi
+- **Debug (`-Onone`) vs Release (`-O`):** `Debug` derlemesinde Swift optimizasyonları kapalıdır, ekstra güvenlik/ARC/Metal doğrulama katmanları çalışır ve SpriteKit + 60–100 Hz sensör işleme yükü Release'e kıyasla 2–4x daha fazla CPU harcar. Gerçek 60 FPS doğrulaması **mutlaka Release veya Profile (`⌘I`)** derlemesiyle yapılmalıdır (`Tanılama` ekranı aktif derleme modunu canlı gösterir).
+- **Xcode Instruments ile Gerçek Cihaz Ölçümü (iPhone 15 Pro):**
+  1. Xcode'da hedef olarak bağlı **iPhone 15 Pro**'yu ve şema olarak **DuckShot**'ı seçin.
+  2. Menüden **Product → Profile (`⌘I`)** seçin (`DuckShot.xcscheme` içinde `ProfileAction` doğrudan **Release** olarak yapılandırılmıştır).
+  3. Instruments penceresinde **Animation Hitches** veya **Time Profiler** şablonunu seçin ve **Points of Interest** aracını ekleyin.
+  4. Kaydı başlatıp 30–60 saniye oynayın; `com.enginkulakli.duckshot` altındaki `AtlasPreload`, `SceneSetup`, `FireEvent` ve varsa `FrameDrop` (>20 ms) işaretlerini inceleyin.
+
+---
+
 ## Doğrulama Durumu (Şeffaf Rapor)
 
 - **Linux (Swift 6.4.3) üzerinde doğrulananlar:**
-  - `DuckShotCore` paketi derlendi ve **22/22 birim testi** (90° silah tutuşu kuaterniyon namlu ışını, ayrı yatay/dikey hassasiyet + ince nişan eğrisi, hafif hedef yardımı, titreşim bastırmalı 5 atış/sn seri parmak algılama, 41 baytlık ikili paket ve otomatik 20x kalibrasyon dahil) başarıyla geçti.
-  - Tüm iOS ve watchOS Swift dosyaları (`CartoonAssetFactory.swift` dahil) `swiftc -parse` sözdizimi kontrolünden 0 hatayla geçti.
-  - `Info.plist` dosyaları, `project.pbxproj` ve `project.yml` sürüm numaraları (`0.4.0` / build `4`) doğrulandı.
+  - `DuckShotCore` paketi derlendi ve **23/23 birim testi** (yeni O(1) telemetri ve performans metrikleri dahil) başarıyla geçti.
+  - Tüm iOS ve watchOS Swift dosyaları (`PerformanceProfiler.swift` ve güncellenmiş `CartoonAssetFactory.swift` dahil) `swiftc -parse` sözdizimi kontrolünden 0 hatayla geçti.
+  - `CartoonSprites.spriteatlas` içindeki tüm 30 `@2x` PNG + `Contents.json` dosyası, `DuckShot.xcscheme` (`ProfileAction`), `Info.plist` dosyaları, `project.pbxproj` ve `project.yml` (`0.4.1` / build `5`) doğrulandı.
 - **Henüz doğrulanmayanlar (macOS + Xcode + gerçek cihazlar gerektirir):**
-  - `xcodebuild` ile iOS 17 / watchOS 10 tam derlemesi.
-  - iPhone 15 Pro üzerinde kararlı 60 FPS ölçümü ve yeni çizgi film görsellerinin/animasyonlarının ekrandaki görsel doğrulaması.
-  - Apple Watch Series 8 üzerinde gerçek 4–5 atış/sn parmak birleştirme testi, silah tutuşu nişangâh hissi ve Always On ekran kararması sırasındaki bağlantı sürekliliği.
+  - `xcodebuild` ile iOS 17 / watchOS 10 derlemesi ve `Assets.xcassets` derleme zamanı `.spriteatlas` paketlemesi.
+  - iPhone 15 Pro üzerinde açılış süresi, kararlı 60 FPS, kare süreleri (ms), CPU/bellek değerleri ve Xcode Instruments (`⌘I`) ölçüm sonuçları.
