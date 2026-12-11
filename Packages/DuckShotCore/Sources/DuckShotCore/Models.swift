@@ -336,7 +336,14 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
     public var falseFireCount: Int
     public var droppedStalePackets: Int
     public var fps: Double
+    public var frameTimeMs: Double
+    public var worstFrameTimeMs: Double
     public var sensorProcessingMs: Double
+    public var startupDurationMs: Double
+    public var cpuUsagePercent: Double
+    public var memoryUsageMB: Double
+    public var assetsLoadedFromAtlas: Bool
+    public var buildConfiguration: String
 
     public static let empty = DiagnosticsSnapshot(
         connectionStatus: .disconnected,
@@ -350,7 +357,14 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
         falseFireCount: 0,
         droppedStalePackets: 0,
         fps: 0,
-        sensorProcessingMs: 0
+        frameTimeMs: 0,
+        worstFrameTimeMs: 0,
+        sensorProcessingMs: 0,
+        startupDurationMs: 0,
+        cpuUsagePercent: 0,
+        memoryUsageMB: 0,
+        assetsLoadedFromAtlas: false,
+        buildConfiguration: ""
     )
 
     public init(
@@ -365,7 +379,14 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
         falseFireCount: Int,
         droppedStalePackets: Int,
         fps: Double = 0,
-        sensorProcessingMs: Double = 0
+        frameTimeMs: Double = 0,
+        worstFrameTimeMs: Double = 0,
+        sensorProcessingMs: Double = 0,
+        startupDurationMs: Double = 0,
+        cpuUsagePercent: Double = 0,
+        memoryUsageMB: Double = 0,
+        assetsLoadedFromAtlas: Bool = false,
+        buildConfiguration: String = ""
     ) {
         self.connectionStatus = connectionStatus
         self.sensorFrequencyHz = sensorFrequencyHz
@@ -378,6 +399,13 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
         self.falseFireCount = falseFireCount
         self.droppedStalePackets = droppedStalePackets
         self.fps = fps
+        self.frameTimeMs = frameTimeMs
+        self.worstFrameTimeMs = worstFrameTimeMs
         self.sensorProcessingMs = sensorProcessingMs
+        self.startupDurationMs = startupDurationMs
+        self.cpuUsagePercent = cpuUsagePercent
+        self.memoryUsageMB = memoryUsageMB
+        self.assetsLoadedFromAtlas = assetsLoadedFromAtlas
+        self.buildConfiguration = buildConfiguration
     }
 }

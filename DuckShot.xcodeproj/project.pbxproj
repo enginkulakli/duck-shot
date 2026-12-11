@@ -14,6 +14,8 @@
 		A10000050000000000000001 /* WatchSessionReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000050000000000000001 /* WatchSessionReceiver.swift */; };
 		A10000060000000000000001 /* HapticFeedbackManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000060000000000000001 /* HapticFeedbackManager.swift */; };
 		A10000090000000000000001 /* CartoonAssetFactory.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000080000000000000001 /* CartoonAssetFactory.swift */; };
+		A10000100000000000000001 /* PerformanceProfiler.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000100000000000000001 /* PerformanceProfiler.swift */; };
+		A10000110000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B10000110000000000000001 /* Assets.xcassets */; };
 		A10000070000000000000001 /* DuckShotCore in Frameworks */ = {isa = PBXBuildFile; productRef = P10000010000000000000001 /* DuckShotCore */; };
 		A10000080000000000000001 /* DuckShotWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = B20000090000000000000001 /* DuckShotWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A20000010000000000000001 /* DuckShotWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000010000000000000001 /* DuckShotWatchApp.swift */; };
@@ -55,6 +57,8 @@
 		B10000050000000000000001 /* WatchSessionReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSessionReceiver.swift; sourceTree = "<group>"; };
 		B10000060000000000000001 /* HapticFeedbackManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HapticFeedbackManager.swift; sourceTree = "<group>"; };
 		B10000080000000000000001 /* CartoonAssetFactory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CartoonAssetFactory.swift; sourceTree = "<group>"; };
+		B10000100000000000000001 /* PerformanceProfiler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceProfiler.swift; sourceTree = "<group>"; };
+		B10000110000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B10000070000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B10000090000000000000001 /* DuckShot.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DuckShot.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B20000010000000000000001 /* DuckShotWatchApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DuckShotWatchApp.swift; sourceTree = "<group>"; };
@@ -112,6 +116,8 @@
 				B10000050000000000000001 /* WatchSessionReceiver.swift */,
 				B10000060000000000000001 /* HapticFeedbackManager.swift */,
 				B10000080000000000000001 /* CartoonAssetFactory.swift */,
+				B10000100000000000000001 /* PerformanceProfiler.swift */,
+				B10000110000000000000001 /* Assets.xcassets */,
 				B10000070000000000000001 /* Info.plist */,
 			);
 			path = DuckShotApp;
@@ -147,6 +153,7 @@
 			buildPhases = (
 				S10000010000000000000001 /* Sources */,
 				D10000010000000000000001 /* Frameworks */,
+				R20000010000000000000001 /* Resources */,
 				E10000010000000000000001 /* Embed Watch Content */,
 			);
 			buildRules = (
@@ -222,6 +229,17 @@
 		};
 /* End PBXProject section */
 
+/* Begin PBXResourcesBuildPhase section */
+		R20000010000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000110000000000000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		S10000010000000000000001 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -234,6 +252,7 @@
 				A10000050000000000000001 /* WatchSessionReceiver.swift in Sources */,
 				A10000060000000000000001 /* HapticFeedbackManager.swift in Sources */,
 				A10000090000000000000001 /* CartoonAssetFactory.swift in Sources */,
+				A10000100000000000000001 /* PerformanceProfiler.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -265,12 +284,12 @@
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_TESTABILITY = YES;
 				GCC_OPTIMIZATION_LEVEL = 0;
-				MARKETING_VERSION = 0.4.0;
+				MARKETING_VERSION = 0.4.1;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				ONLY_ACTIVE_ARCH = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -285,11 +304,11 @@
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 4;
+				CURRENT_PROJECT_VERSION = 5;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
-				MARKETING_VERSION = 0.4.0;
+				MARKETING_VERSION = 0.4.1;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_VERSION = 5.9;

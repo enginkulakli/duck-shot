@@ -3,175 +3,275 @@ import SpriteKit
 import UIKit
 import DuckShotCore
 
-struct ContentView: View {
-    @StateObject private var receiver = WatchSessionReceiver()
-    @State private var scene: GameScene = {
-        let s = GameScene(size: CGSize(width: 844, height: 390))
+/// `GameScene` örneğini uygulama ömrü boyunca kesin olarak tek bir kez oluşturan tutucu.
+/// SwiftUI `@State` varsayılan başlatıcısının aksine görünüm yeniden yapılandırmalarında
+/// sahneyi asla ikinci kez oluşturmaz.
+final class GameSceneHolder: ObservableObject {
+    let scene: GameScene
+    private var isWired = false
+
+    init() {
+        let s = GameScene(size: CGSize(width: 852, height: 393))
         s.scaleMode = .resizeFill
-        return s
-    }()
+        self.scene = s
+    }
 
-    @State private var score: Int = 0
-    @State private var hits: Int = 0
-    @State private var misses: Int = 0
-    @State private var showDiagnostics = false
-    @State private var showSettings = false
-    @State private var calibrationToast = false
+    func wireOnce(
+        receiver: WatchSessionReceiver,
+        hudState: GameHUDState
+    ) {
+        guard !isWired else { return }
+        isWired = true
 
-    private var accuracyText: String {
+        scene.onHUDUpdate = { [weak hudState] newScore, newHits, newMisses in
+            DispatchQueue.main.async {
+                hudState?.score = newScore
+                hudState?.hits = newHits
+                hudState?.misses = newMisses
+            }
+        }
+
+        scene.onPhoneTapFire = { [weak receiver] point in
+            receiver?.recordLocalPhoneFire(at: point)
+        }
+
+        scene.onFrameMetricsUpdate = { [weak receiver] fps, frameMs, worstMs in
+            receiver?.recordFrameMetrics(fps: fps, frameTimeMs: frameMs, worstFrameTimeMs: worstMs)
+        }
+
+        scene.onStartupCompleted = { [weak receiver] startupMs, fromAtlas in
+            receiver?.recordStartup(durationMs: startupMs, fromAtlas: fromAtlas)
+        }
+
+        receiver.onAimUpdated = { [weak scene] aim in
+            scene?.updateAim(aim)
+        }
+
+        receiver.onFireReceived = { [weak scene] _, aim in
+            scene?.handleFire(at: aim)
+        }
+
+        receiver.onCalibrateReceived = { [weak hudState] in
+            hudState?.showCalibrationToast()
+        }
+
+        scene.updateAimAssist(
+            enabled: receiver.aimSettings.aimAssistEnabled,
+            strength: receiver.aimSettings.aimAssistStrength
+        )
+    }
+}
+
+/// Skor ve toast durumunu `SpriteView`'dan tamamen izole eden HUD durumu.
+final class GameHUDState: ObservableObject {
+    @Published var score: Int = 0
+    @Published var hits: Int = 0
+    @Published var misses: Int = 0
+    @Published var calibrationToast: Bool = false
+
+    var accuracyText: String {
         let total = hits + misses
         guard total > 0 else { return "—" }
         let pct = Int((Double(hits) / Double(total)) * 100.0)
         return "%\(pct)"
     }
 
+    func showCalibrationToast() {
+        DispatchQueue.main.async { [weak self] in
+            withAnimation {
+                self?.calibrationToast = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                withAnimation {
+                    self?.calibrationToast = false
+                }
+            }
+        }
+    }
+}
+
+/// `SpriteView`'ı telemetri ve HUD güncellemelerinden tamamen izole eden alt görünüm.
+/// `receiver.diagnostics` veya skor değiştiğinde bu görünüm ASLA yeniden değerlendirilmez.
+private struct GameCanvasView: View, Equatable {
+    let scene: GameScene
+
+    static func == (lhs: GameCanvasView, rhs: GameCanvasView) -> Bool {
+        lhs.scene === rhs.scene
+    }
+
+    var body: some View {
+        SpriteView(scene: scene, preferredFramesPerSecond: 60)
+            .ignoresSafeArea()
+    }
+}
+
+struct ContentView: View {
+    @StateObject private var sceneHolder = GameSceneHolder()
+    @StateObject private var receiver = WatchSessionReceiver()
+    @StateObject private var hudState = GameHUDState()
+
     var body: some View {
         ZStack {
-            SpriteView(scene: scene, preferredFramesPerSecond: 60)
-                .ignoresSafeArea()
+            // İzole SpriteKit tuvali: HUD / telemetri yayınlarından etkilenmez.
+            GameCanvasView(scene: sceneHolder.scene)
+                .equatable()
 
-            // Modern, düşük GPU yükü olan çizgi film HUD (ağır canlı blur kullanılmaz)
-            VStack {
-                HStack(spacing: 10) {
-                    // Puan / İsabet / İska / Yüzde göstergesi
-                    HStack(spacing: 14) {
-                        hudBadge(title: "PUAN", value: "\(score)", accent: Color(red: 1.0, green: 0.88, blue: 0.25))
-                        hudBadge(title: "İSABET", value: "\(hits)", accent: Color(red: 0.32, green: 0.94, blue: 0.48))
-                        hudBadge(title: "ISKA", value: "\(misses)", accent: Color(red: 1.0, green: 0.44, blue: 0.44))
-                        hudBadge(title: "ORAN", value: accuracyText, accent: Color(red: 0.56, green: 0.84, blue: 1.0))
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .background(hudPillBackground)
-
-                    // Canlı bağlantı + gecikme özeti
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(connectionColor)
-                            .frame(width: 9, height: 9)
-                        Text(receiver.diagnostics.connectionStatus.displayNameTR)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.white)
-                        if receiver.diagnostics.latencyMs > 0 {
-                            Text(String(format: "• %.0f ms", receiver.diagnostics.latencyMs))
-                                .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.8))
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(hudPillBackground)
-
-                    Spacer()
-
-                    // Hızlı işlem düğmeleri
-                    HStack(spacing: 8) {
-                        Button {
-                            receiver.requestRemoteCalibration()
-                        } label: {
-                            Label("Merkezle", systemImage: "dot.scope")
-                                .font(.caption.weight(.bold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.teal)
-
-                        Button {
-                            showSettings = true
-                        } label: {
-                            Label("Ayarlar", systemImage: "slider.horizontal.3")
-                                .font(.caption.weight(.bold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.blue)
-
-                        Button {
-                            showDiagnostics = true
-                        } label: {
-                            Label("Tanılama", systemImage: "waveform.path.ecg")
-                                .font(.caption.weight(.bold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.indigo)
-
-                        Button {
-                            scene.resetGame()
-                        } label: {
-                            Image(systemName: "arrow.counterclockwise")
-                                .font(.caption.weight(.bold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Color.black.opacity(0.55))
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-
-                if calibrationToast {
-                    Text("Nişangâh Merkezlendi")
-                        .font(.caption.weight(.heavy))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(Color.teal.opacity(0.92), in: Capsule())
-                        .foregroundStyle(.white)
-                        .transition(.opacity)
-                }
-
-                Spacer()
-
-                // Alt çubuk: hızlı Yanlış Ateşleme işaretleme ve canlı FPS/Hz şeridi
-                HStack {
-                    Button {
-                        receiver.markFalseFire()
-                    } label: {
-                        Label(
-                            "Yanlış Ateşleme (\(receiver.diagnostics.falseFireCount))",
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Color.orange.opacity(0.82), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer()
-
-                    Text(
-                        String(
-                            format: "%.0f FPS • Saat: %.0f Hz • Aktarım: %.0f Hz",
-                            receiver.diagnostics.fps,
-                            receiver.diagnostics.sensorFrequencyHz,
-                            receiver.diagnostics.transmissionFrequencyHz
-                        )
+            // Yalnızca HUD bileşeni telemetri/skor değişikliklerini dinler.
+            HUDOverlayView(
+                receiver: receiver,
+                hudState: hudState,
+                onResetGame: { sceneHolder.scene.resetGame() },
+                onSettingsChanged: { newSettings in
+                    sceneHolder.scene.updateAimAssist(
+                        enabled: newSettings.aimAssistEnabled,
+                        strength: newSettings.aimAssistStrength
                     )
-                    .font(.caption2.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(hudPillBackground)
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
-            }
+            )
         }
         .statusBarHidden(true)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            wireCallbacks()
-            scene.updateAimAssist(
-                enabled: receiver.aimSettings.aimAssistEnabled,
-                strength: receiver.aimSettings.aimAssistStrength
-            )
+            sceneHolder.wireOnce(receiver: receiver, hudState: hudState)
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
         }
+    }
+}
+
+private struct HUDOverlayView: View {
+    @ObservedObject var receiver: WatchSessionReceiver
+    @ObservedObject var hudState: GameHUDState
+    let onResetGame: () -> Void
+    let onSettingsChanged: (AimSettings) -> Void
+
+    @State private var showDiagnostics = false
+    @State private var showSettings = false
+
+    var body: some View {
+        VStack {
+            HStack(spacing: 10) {
+                HStack(spacing: 14) {
+                    hudBadge(title: "PUAN", value: "\(hudState.score)", accent: Color(red: 1.0, green: 0.88, blue: 0.25))
+                    hudBadge(title: "İSABET", value: "\(hudState.hits)", accent: Color(red: 0.32, green: 0.94, blue: 0.48))
+                    hudBadge(title: "ISKA", value: "\(hudState.misses)", accent: Color(red: 1.0, green: 0.44, blue: 0.44))
+                    hudBadge(title: "ORAN", value: hudState.accuracyText, accent: Color(red: 0.56, green: 0.84, blue: 1.0))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(hudPillBackground)
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(connectionColor)
+                        .frame(width: 9, height: 9)
+                    Text(receiver.diagnostics.connectionStatus.displayNameTR)
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                    if receiver.diagnostics.latencyMs > 0 {
+                        Text(String(format: "• %.0f ms", receiver.diagnostics.latencyMs))
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.8))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(hudPillBackground)
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    Button {
+                        receiver.requestRemoteCalibration()
+                    } label: {
+                        Label("Merkezle", systemImage: "dot.scope")
+                            .font(.caption.weight(.bold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.teal)
+
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Label("Ayarlar", systemImage: "slider.horizontal.3")
+                            .font(.caption.weight(.bold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.blue)
+
+                    Button {
+                        showDiagnostics = true
+                    } label: {
+                        Label("Tanılama", systemImage: "waveform.path.ecg")
+                            .font(.caption.weight(.bold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+
+                    Button {
+                        onResetGame()
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.caption.weight(.bold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color.black.opacity(0.55))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+
+            if hudState.calibrationToast {
+                Text("Nişangâh Merkezlendi")
+                    .font(.caption.weight(.heavy))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color.teal.opacity(0.92), in: Capsule())
+                    .foregroundStyle(.white)
+                    .transition(.opacity)
+            }
+
+            Spacer()
+
+            HStack {
+                Button {
+                    receiver.markFalseFire()
+                } label: {
+                    Label(
+                        "Yanlış Ateşleme (\(receiver.diagnostics.falseFireCount))",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.orange.opacity(0.82), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                Text(
+                    String(
+                        format: "%.0f FPS (%.1f ms) • Saat: %.0f Hz • Aktarım: %.0f Hz",
+                        receiver.diagnostics.fps,
+                        receiver.diagnostics.frameTimeMs,
+                        receiver.diagnostics.sensorFrequencyHz,
+                        receiver.diagnostics.transmissionFrequencyHz
+                    )
+                )
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(hudPillBackground)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+        }
         .onChange(of: receiver.aimSettings) { _, newSettings in
-            scene.updateAimAssist(
-                enabled: newSettings.aimAssistEnabled,
-                strength: newSettings.aimAssistStrength
-            )
+            onSettingsChanged(newSettings)
         }
         .sheet(isPresented: $showDiagnostics) {
             DiagnosticsView(receiver: receiver)
@@ -188,43 +288,6 @@ struct ContentView: View {
                 Capsule()
                     .stroke(Color.white.opacity(0.24), lineWidth: 1.2)
             )
-    }
-
-    private func wireCallbacks() {
-        scene.onHUDUpdate = { newScore, newHits, newMisses in
-            DispatchQueue.main.async {
-                score = newScore
-                hits = newHits
-                misses = newMisses
-            }
-        }
-
-        scene.onPhoneTapFire = { point in
-            receiver.recordLocalPhoneFire(at: point)
-        }
-
-        scene.onFPSUpdate = { fps in
-            receiver.recordFPS(fps)
-        }
-
-        receiver.onAimUpdated = { aim in
-            scene.updateAim(aim)
-        }
-
-        receiver.onFireReceived = { _, aim in
-            scene.handleFire(at: aim)
-        }
-
-        receiver.onCalibrateReceived = {
-            withAnimation {
-                calibrationToast = true
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                withAnimation {
-                    calibrationToast = false
-                }
-            }
-        }
     }
 
     private func hudBadge(title: String, value: String, accent: Color) -> some View {
@@ -248,7 +311,7 @@ struct ContentView: View {
 }
 
 /// Ayrı yatay/dikey hassasiyet, ince nişan eğrisi, yumuşatma, titreme filtresi ve
-/// hafif hedef yardımı ayar ekranı (v0.4.0).
+/// hafif hedef yardımı ayar ekranı.
 private struct AimSettingsView: View {
     @Binding var settings: AimSettings
     @Environment(\.dismiss) private var dismiss
