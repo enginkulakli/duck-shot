@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CoreMotion
 import WatchKit
 import DuckShotCore
@@ -9,10 +10,8 @@ import DuckShotCore
 /// - Açılıp kapatılabilir, sensör-bastırmalı ateş titreşimi,
 /// - Yalnızca kayıt/kalibrasyon sırasında açılan ham sensör akışıyla düşük CPU kullanımı.
 final class MotionController: ObservableObject {
-    @Published private(set) var isRunning: Bool = false
+    private var isRunning = false
     @Published private(set) var sensorFrequencyHz: Double = 0
-    @Published private(set) var sensorProcessingMs: Double = 0
-    @Published private(set) var latestAim: NormalizedPoint = .center
     @Published private(set) var lastFireLabel: String = "Henüz ateş edilmedi"
     @Published private(set) var isRecordingCSV: Bool = false
     @Published private(set) var recordedSampleCount: Int = 0
@@ -26,24 +25,26 @@ final class MotionController: ObservableObject {
 
     @Published var samplingRate: SensorSamplingRate = .hz100 {
         didSet {
-            if isRunning {
-                restartMotionUpdates()
+            if isRunning, oldValue != samplingRate {
+                let rate = samplingRate
+                motionQueue.addOperation { [weak self] in self?.restartMotionUpdates(rate: rate) }
             }
         }
     }
 
     @Published var pinchEnabled: Bool = true {
         didSet {
-            motionQueue.addOperation { [weak self] in
-                self?.pinchDetector.isEnabled = self?.pinchEnabled ?? true
-            }
+            let enabled = pinchEnabled
+            motionQueue.addOperation { [weak self] in self?.pinchDetector.isEnabled = enabled }
         }
     }
 
     /// Her başarılı ateşlemede Apple Watch kısa ve belirgin titreşim versin mi?
     @Published var hapticOnFireEnabled: Bool = true {
         didSet {
-            UserDefaults.standard.set(hapticOnFireEnabled, forKey: Self.hapticEnabledStorageKey)
+            let enabled = hapticOnFireEnabled
+            UserDefaults.standard.set(enabled, forKey: Self.hapticEnabledStorageKey)
+            motionQueue.addOperation { [weak self] in self?.fireHaptics = enabled }
         }
     }
 
@@ -105,7 +106,7 @@ final class MotionController: ObservableObject {
 
     let sender: WatchSessionSender
 
-    private let motionManager = CMMotionManager()
+    private lazy var motionManager = CMMotionManager()
     private let motionQueue: OperationQueue = {
         let q = OperationQueue()
         q.name = "com.duckshot.watch.motionQueue"
@@ -114,6 +115,11 @@ final class MotionController: ObservableObject {
         return q
     }()
 
+    // Aşağıdaki sensör durumu yalnızca motionQueue üzerinde güncellenir.
+    private var activeRate: SensorSamplingRate = .hz100
+    private var fireHaptics = true
+    private var motionFrequencyHz = 0.0
+    private var motionGeneration = 0
     private var aimProcessor = AimProcessor(settings: .default)
     private var pinchDetector = PinchFireDetector(config: .default, isEnabled: true)
     private var frequencyMeter = FrequencyMeter(windowSeconds: 1.0)
@@ -150,7 +156,7 @@ final class MotionController: ObservableObject {
         }
 
         self.sender.onSettingsReceived = { [weak self] newSettings in
-            self?.motionQueue.addOperation {
+            self?.motionQueue.addOperation { [weak self] in
                 self?.aimProcessor.settings = newSettings
             }
         }
@@ -192,38 +198,43 @@ final class MotionController: ObservableObject {
 
     /// Seçilen örnekleme hızıyla (60 Hz / 100 Hz) CoreMotion başlatır.
     func start() {
-        guard !isRunning else { return }
-        guard motionManager.isDeviceMotionAvailable else { return }
-
-        frequencyMeter.reset()
-        pinchDetector.reset()
-        aimProcessor.resetCalibration()
-        beginDeviceMotionUpdates()
-
+        guard PerformanceOptions.current.sensors, !isRunning, motionManager.isDeviceMotionAvailable else { return }
+        // onAppear ve scenePhase ardışık geldiğinde ikinci bir başlangıç planlama.
+        isRunning = true
+        let rate = samplingRate
+        let haptics = hapticOnFireEnabled
+        motionQueue.addOperation { [weak self] in
+            guard let self else { return }
+            self.activeRate = rate
+            self.fireHaptics = haptics
+            self.pinchDetector.reset()
+            self.aimProcessor.resetCalibration()
+            self.lastSample = nil
+            self.beginDeviceMotionUpdates()
+        }
         if let saved = activeCalibrationProfile {
             sender.sendCalibrationProfile(saved)
-        }
-
-        DispatchQueue.main.async {
-            self.isRunning = true
         }
     }
 
     func stop() {
+        guard isRunning else { return }
+        isRunning = false
         normalPhaseTimer?.invalidate()
-        motionManager.stopDeviceMotionUpdates()
-        stopRawSensorsIfNeeded()
-        DispatchQueue.main.async {
-            self.isRunning = false
-            self.sensorFrequencyHz = 0
+        if sensorFrequencyHz != 0 { sensorFrequencyHz = 0 }
+        motionQueue.addOperation { [weak self] in
+            guard let self else { return }
+            self.motionGeneration &+= 1
+            self.motionManager.stopDeviceMotionUpdates()
+            self.stopRawSensorsIfNeeded()
         }
     }
 
-    private func restartMotionUpdates() {
+    private func restartMotionUpdates(rate: SensorSamplingRate) {
+        activeRate = rate
         motionManager.stopDeviceMotionUpdates()
         let shouldKeepRaw = rawSensorsActive
         stopRawSensorsIfNeeded()
-        frequencyMeter.reset()
         beginDeviceMotionUpdates()
         if shouldKeepRaw {
             startRawSensorsIfNeeded()
@@ -231,9 +242,14 @@ final class MotionController: ObservableObject {
     }
 
     private func beginDeviceMotionUpdates() {
-        motionManager.deviceMotionUpdateInterval = samplingRate.intervalSeconds
+        motionGeneration &+= 1
+        let generation = motionGeneration
+        frequencyMeter.reset()
+        motionFrequencyHz = 0
+        smoothedProcessingMs = 0
+        motionManager.deviceMotionUpdateInterval = activeRate.intervalSeconds
         motionManager.startDeviceMotionUpdates(using: .xArbitraryZVertical, to: motionQueue) { [weak self] motion, _ in
-            guard let self, let motion else { return }
+            guard let self, let motion, self.motionGeneration == generation else { return }
             self.handleDeviceMotion(motion)
         }
     }
@@ -241,8 +257,8 @@ final class MotionController: ObservableObject {
     /// Ham ivmeölçer ve jiroskop akışları yalnızca CSV kaydı veya kalibrasyon açıkken çalıştırılır
     /// (normal oyunda CPU yükünü azaltır).
     private func startRawSensorsIfNeeded() {
-        guard !rawSensorsActive else { return }
-        let interval = samplingRate.intervalSeconds
+        guard PerformanceOptions.current.sensors, PerformanceOptions.current.diagnostics, !rawSensorsActive else { return }
+        let interval = activeRate.intervalSeconds
         if motionManager.isAccelerometerAvailable {
             motionManager.accelerometerUpdateInterval = interval
             motionManager.startAccelerometerUpdates(to: motionQueue) { [weak self] data, _ in
@@ -277,6 +293,7 @@ final class MotionController: ObservableObject {
 
     /// Mevcut bilek pozisyonunu ekranın merkezine (0.5, 0.5) kalibre eder.
     func calibrate() {
+        guard PerformanceOptions.current.sensors else { return }
         playHapticWithBlanking(.directionUp, blankSeconds: 0.14)
         motionQueue.addOperation { [weak self] in
             guard let self else { return }
@@ -285,11 +302,7 @@ final class MotionController: ObservableObject {
             } else {
                 self.aimProcessor.resetCalibration()
             }
-            let hz = self.sensorFrequencyHz
-            self.sender.sendCalibrate(sensorHz: hz)
-            DispatchQueue.main.async {
-                self.latestAim = .center
-            }
+            self.sender.sendCalibrate(sensorHz: self.motionFrequencyHz)
         }
     }
 
@@ -308,16 +321,17 @@ final class MotionController: ObservableObject {
                 event: event,
                 aimPoint: aim,
                 gyro: gyro,
-                sensorHz: self.sensorFrequencyHz,
+                sensorHz: self.motionFrequencyHz,
                 processingMs: self.smoothedProcessingMs
             )
-            DispatchQueue.main.async {
-                self.lastFireLabel = "Dokunma ile ateş"
+            if PerformanceOptions.current.ui {
+                DispatchQueue.main.async { self.lastFireLabel = "Dokunma ile ateş" }
             }
         }
     }
 
     private func playHapticWithBlanking(_ type: WKHapticType, blankSeconds: Double) {
+        guard PerformanceOptions.current.haptics else { return }
         let now = Date().timeIntervalSince1970
         motionQueue.addOperation { [weak self] in
             self?.pinchDetector.notifyHapticTriggered(at: now, duration: blankSeconds)
@@ -328,6 +342,7 @@ final class MotionController: ObservableObject {
     // MARK: - Ham Sensör CSV Kaydı
 
     func toggleRawCSVRecording() {
+        guard PerformanceOptions.current.diagnostics, PerformanceOptions.current.sensors else { return }
         if isRecordingCSV {
             stopAndExportCSV(prefix: "raw_sensor")
         } else {
@@ -348,38 +363,45 @@ final class MotionController: ObservableObject {
 
     private func stopAndExportCSV(prefix: String) {
         motionQueue.addOperation { [weak self] in
-            guard let self else { return }
+            guard let self, self.recorder.isRecording else { return }
             self.recorder.stop()
             self.stopRawSensorsIfNeeded()
-            let csv = self.recorder.exportCSV()
-            let sampleCount = self.recorder.records.count
-            let rate = self.samplingRate.rawValue
+            let recording = self.recorder
+            let rate = self.activeRate.rawValue
+            // Binlerce satırın biçimlendirilmesi ve dosya G/Ç sensörleri durdurmamalı.
+            DispatchQueue.global(qos: .utility).async {
+                self.exportCSV(recording, rate: rate, prefix: prefix)
+            }
+        }
+    }
 
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyyMMdd_HHmmss"
-            let fileName = "duckshot_\(prefix)_\(rate)Hz_\(formatter.string(from: Date())).csv"
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+    private func exportCSV(_ recording: SensorDataRecorder, rate: Int, prefix: String) {
+        let csv = recording.exportCSV()
+        let sampleCount = recording.records.count
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let fileName = "duckshot_\(prefix)_\(rate)Hz_\(formatter.string(from: Date())).csv"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
 
-            do {
-                try csv.write(to: url, atomically: true, encoding: .utf8)
-                self.sender.transferCSVFile(
-                    at: url,
-                    metadata: [
-                        "fileName": fileName,
-                        "sampleCount": sampleCount,
-                        "targetHz": rate
-                    ]
-                )
-                DispatchQueue.main.async {
-                    self.isRecordingCSV = false
-                    self.recordedSampleCount = sampleCount
-                    self.lastCSVTransferStatus = "iPhone'a aktarıldı (\(sampleCount) örnek)"
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.isRecordingCSV = false
-                    self.lastCSVTransferStatus = "CSV yazılamadı"
-                }
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+            let queued = self.sender.transferCSVFile(
+                at: url,
+                metadata: [
+                    "fileName": fileName,
+                    "sampleCount": sampleCount,
+                    "targetHz": rate
+                ]
+            )
+            DispatchQueue.main.async {
+                self.isRecordingCSV = false
+                self.recordedSampleCount = sampleCount
+                self.lastCSVTransferStatus = queued ? "Aktarım sırada (\(sampleCount) örnek)" : "CSV kaydedildi, aktarım yok"
+            }
+        } catch {
+            DispatchQueue.main.async {
+                self.isRecordingCSV = false
+                self.lastCSVTransferStatus = "CSV yazılamadı"
             }
         }
     }
@@ -388,6 +410,7 @@ final class MotionController: ObservableObject {
 
     /// Elle düğmeye basma zorunluluğu olmadan 5 sn normal bilek hareketi + 20 otomatik parmak birleştirme başlatır.
     func startPinchCalibration() {
+        guard PerformanceOptions.current.sensors else { return }
         normalPhaseTimer?.invalidate()
         playHapticWithBlanking(.start, blankSeconds: 0.16)
 
@@ -398,16 +421,18 @@ final class MotionController: ObservableObject {
             self.calibrationSession.startNormalWristPhase()
             self.activeRecordingLabel = .normalWristMovement
             self.activeTrialIndex = 0
-            self.recorder.start(at: Date().timeIntervalSince1970)
+            let record = PerformanceOptions.current.diagnostics
+            if record { self.recorder.start(at: Date().timeIntervalSince1970) }
+            let phase = self.calibrationSession.phase
 
             DispatchQueue.main.async {
-                self.isRecordingCSV = true
-                self.calibrationPhase = self.calibrationSession.phase
+                self.isRecordingCSV = record
+                self.calibrationPhase = phase
                 self.calibrationNormalSecondsLeft = 5
                 self.calibrationAutoDetectedCount = 0
                 self.calibrationMissedCount = 0
                 self.calibrationGuidanceText = "Bileğinizi normal nişan alır gibi oynatın"
-                self.lastCSVTransferStatus = "Otomatik kalibrasyon kaydı sürüyor"
+                if record { self.lastCSVTransferStatus = "Otomatik kalibrasyon kaydı sürüyor" }
                 self.startNormalPhaseCountdown()
             }
         }
@@ -483,9 +508,11 @@ final class MotionController: ObservableObject {
     // MARK: - Sensör İşleme
 
     private func handleDeviceMotion(_ motion: CMDeviceMotion) {
-        let processingStart = Date().timeIntervalSince1970
-        let now = processingStart
-        let hz = frequencyMeter.recordSample(at: now)
+        let diagnostics = PerformanceOptions.current.diagnostics
+        let processingStart = diagnostics ? ProcessInfo.processInfo.systemUptime : 0
+        let now = Date().timeIntervalSince1970
+        let hz = diagnostics ? frequencyMeter.recordSample(at: motion.timestamp) : 0
+        motionFrequencyHz = hz
 
         let q = motion.attitude.quaternion
         let sample = MotionSample(
@@ -578,7 +605,7 @@ final class MotionController: ObservableObject {
                 timestamp: now,
                 label: rowLabel,
                 trialIndex: activeTrialIndex,
-                targetRateHz: samplingRate.rawValue,
+                targetRateHz: activeRate.rawValue,
                 rawAccelerometer: latestRawAccelerometer,
                 userAcceleration: sample.userAcceleration,
                 rawGyroscope: latestRawGyroscope,
@@ -592,14 +619,16 @@ final class MotionController: ObservableObject {
             )
         }
 
-        let elapsedMs = (Date().timeIntervalSince1970 - processingStart) * 1000.0
-        smoothedProcessingMs = smoothedProcessingMs == 0
-            ? elapsedMs
-            : (smoothedProcessingMs * 0.85 + elapsedMs * 0.15)
+        if diagnostics {
+            let elapsedMs = (ProcessInfo.processInfo.systemUptime - processingStart) * 1000.0
+            smoothedProcessingMs = smoothedProcessingMs == 0
+                ? elapsedMs
+                : (smoothedProcessingMs * 0.85 + elapsedMs * 0.15)
+        }
 
         // 1) Normal oyunda parmak birleştirme algılandıysa anında (opsiyonel) titreşim + ateş paketi.
         if !isCalibrating, let fireEvent = metrics.fireEvent {
-            if hapticOnFireEnabled {
+            if PerformanceOptions.current.haptics, fireHaptics {
                 // Titreşim öncesi bastırma penceresini açarak titreşimin tekrar tetiklemesini önle.
                 pinchDetector.notifyHapticTriggered(at: now)
                 WKInterfaceDevice.current().play(.click)
@@ -611,8 +640,10 @@ final class MotionController: ObservableObject {
                 sensorHz: hz,
                 processingMs: smoothedProcessingMs
             )
-            DispatchQueue.main.async { [weak self] in
-                self?.lastFireLabel = String(format: "Parmak (%.3fG)", fireEvent.impulseStrength)
+            if PerformanceOptions.current.ui, !isScreenDimmed {
+                DispatchQueue.main.async { [weak self] in
+                    self?.lastFireLabel = String(format: "Parmak (%.3fG)", fireEvent.impulseStrength)
+                }
             }
         }
 
@@ -625,19 +656,17 @@ final class MotionController: ObservableObject {
         )
 
         // 3) Watch UI'yi düşük sıklıkta (~5 Hz) güncelle; Always On kararmış ekranda UI'yi atla.
-        guard !isScreenDimmed else { return }
+        guard PerformanceOptions.current.ui, diagnostics, !isScreenDimmed else { return }
         uiThrottleCounter += 1
-        let throttleStride = max(12, samplingRate.rawValue / 5)
+        let throttleStride = max(12, activeRate.rawValue / 5)
         if uiThrottleCounter >= throttleStride {
             uiThrottleCounter = 0
             let sampleCount = recorder.records.count
-            let procMs = smoothedProcessingMs
             DispatchQueue.main.async { [weak self] in
-                self?.sensorFrequencyHz = hz
-                self?.sensorProcessingMs = procMs
-                self?.latestAim = aim
-                if self?.isRecordingCSV == true {
-                    self?.recordedSampleCount = sampleCount
+                guard let self, self.isRunning else { return }
+                if self.sensorFrequencyHz != hz { self.sensorFrequencyHz = hz }
+                if self.isRecordingCSV, self.recordedSampleCount != sampleCount {
+                    self.recordedSampleCount = sampleCount
                 }
             }
         }

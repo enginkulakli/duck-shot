@@ -42,6 +42,15 @@
             ReferencedContainer = "container:DuckShot.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
+      <CommandLineArguments>
+         <CommandLineArgument argument = "-DSDisableWatch" isEnabled = "NO"/>
+         <CommandLineArgument argument = "-DSDisableSensors" isEnabled = "NO"/>
+         <CommandLineArgument argument = "-DSDisableGraphics" isEnabled = "NO"/>
+         <CommandLineArgument argument = "-DSDisableEffects" isEnabled = "NO"/>
+         <CommandLineArgument argument = "-DSDisableUI" isEnabled = "NO"/>
+         <CommandLineArgument argument = "-DSDisableHaptics" isEnabled = "NO"/>
+         <CommandLineArgument argument = "-DSDisableDiagnostics" isEnabled = "NO"/>
+      </CommandLineArguments>
    </LaunchAction>
    <ProfileAction
       buildConfiguration = "Release"

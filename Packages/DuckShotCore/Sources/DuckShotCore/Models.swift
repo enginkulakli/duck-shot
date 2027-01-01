@@ -324,10 +324,19 @@ public enum ConnectionStatus: String, Codable, Equatable, Sendable {
 }
 
 /// Tanılama ekranında canlı gösterilen tüm metrikler.
-public struct DiagnosticsSnapshot: Equatable, Sendable {
+public struct DiagnosticsSnapshot: Codable, Equatable, Sendable {
     public var connectionStatus: ConnectionStatus
     public var sensorFrequencyHz: Double
+    /// Son bir saniyedeki telefon alımı. Önceki alan adını korur.
     public var transmissionFrequencyHz: Double
+    public var watchSendHz: Double?
+    public var watchOptions: PerformanceOptions?
+    public var averageFPS: Double = 0
+    public var minimumFPS: Double = 0
+    public var averageFrameMs: Double = 0
+    public var longestFrameMs: Double = 0
+    public var measuredIntervals: Int = 0
+    public var measuredSeconds: Double = 0
     public var latencyMs: Double
     public var averageLatencyMs: Double
     public var latestGyro: Vector3

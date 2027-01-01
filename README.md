@@ -1,8 +1,14 @@
-# Duck Shot v0.1.0 – Apple Watch Kontrollü Oyun Prototipi
+# Duck Shot v0.4.2 (6) – Apple Watch kontrollü oyun
 
-Apple Watch Series 8 hareket sensörleriyle (60 Hz jiroskop + ivmeölçer) iPhone 15 Pro yatay ekranındaki nişangâhı gerçek zamanlı kontrol eden, tamamen özgün görselli ve düşük gecikme odaklı iOS + watchOS oyun prototipi.
+Apple Watch hareket sensörleriyle iPhone'daki nişangâhı kontrol eden iOS ve watchOS oyunu. SpriteKit sahnesi özgün çizimlerden oluşan `CartoonSprites` atlasını kullanır.
 
-> **Telif Notu:** Tüm ördekler, arka plan ve ıskalama durumunda çıkan **"Kıkırdayan Tilki"** çizgi karakteri SpriteKit `SKShapeNode` ile sıfırdan çizilmiştir. Nintendo Duck Hunt'a ait hiçbir görsel, ses veya karakter içermez.
+> Ördekler, arka plan ve **Kıkırdayan Tilki** bu oyun için çizilmiştir. Nintendo Duck Hunt'a ait hiçbir görsel, ses veya karakter içermez.
+
+**[Türkçe performans incelemesi ve cihaz test planı](docs/performans-0.4.2.md)** · v0.3.0, v0.4.0 ve v0.4.1 karşılaştırması, ekran görüntüsü, test matrisi, JSON alanları ve Instruments kılavuzu.
+
+- Telefonda **Tanılama → Performans testi**, saatte **Performans testi** ile bileşenleri ayrı ayrı kapatın. Ayarlar o cihazdaki sonraki tam açılışta uygulanır. Varsayılan olarak tüm bileşenler açıktır.
+- Ölçüm sonunda telefonda **Tanılama → JSON raporu hazırla → Raporu paylaş** yolunu kullanın. Tanılamanın kapalı olduğu koşul için Xcode Instruments kullanın.
+- 60 FPS hedefi ve açılış süresi bu sürüm için gerçek cihazda henüz doğrulanmadı.
 
 ---
 
@@ -34,12 +40,12 @@ duck-shot/
 
 1. **Oyun Mekanikleri (iOS / SpriteKit)**
    - Yatay (Landscape) kilitli ekran, gökyüzü, hareketli bulutlar ve çimenlik alan.
-   - Rastgele yönlerde uçan özgün vektör ördekler, vurulunca dönerek düşme + tüy parçacıkları + puan artışı.
+   - Rastgele yönlerde uçan özgün çizimli ördekler, vurulunca dönerek düşme + tüy parçacıkları + puan artışı.
    - Iskalama durumunda çimenlerin arkasından çıkıp oyuncuyla dalga geçen özgün **Kıkırdayan Tilki** çizgi karakteri.
    - iPhone 15 Pro için Core Haptics isabet/ıskalama titreşimi.
 
 2. **Apple Watch Series 8 Kontrolü (watchOS / CoreMotion)**
-   - `CMMotionManager` ile **60 Hz** hedefiyle jiroskop + ivmeölçer (`CMDeviceMotion`).
+   - `CMMotionManager` ile **60 veya 100 Hz** hedefiyle jiroskop + ivmeölçer (`CMDeviceMotion`).
    - Series 8'de bulunmayan sistem jest API'lerine **bağımlı değildir**; parmak birleştirme (başparmak + işaret parmağı) yüksek geçiren ivme darbesi + jerk + açısal hız reddiyle (`PinchFireDetector`) saf Swift'te algılanır.
    - Parmak algılaması güvenilir olmadığında saat ekranında büyük **"ATEŞ ET"** (dokunarak ateş etme) düğmesi her zaman hazırdır; parmak algılama açılıp kapatılabilir ve eşiği (*Hassas / Orta / Sert*) değiştirilebilir.
    - **"Kalibre Et"** düğmesi mevcut bilek pozisyonunu ekranın merkezine `(0.5, 0.5)` sabitler.
@@ -47,15 +53,16 @@ duck-shot/
 
 3. **Düşük Gecikmeli WatchConnectivity Bağlantısı**
    - **Tek in-flight (son-değer-kazanır) hareket gönderimi:** Önceki hareket paketi henüz ulaşmadan yeni sensör örneği gelirse kuyruğa yığılmaz; yalnızca en güncel paket saklanıp gönderilir.
-   - **Sıra numarası ve yaş filtresi:** iPhone tarafında eski sıra numaralı veya >250 ms gecikmiş hareket paketleri atılır.
+   - **Sıra numarası ve yaş filtresi:** Telefon, sırası geçmiş hareketleri ve bağlantıdaki en düşük gecikmeye göre 250 ms üzerinde ek gecikmesi olan hareketleri filtreler.
    - **Anlık ateş önceliği:** Ateş ve kalibrasyon paketleri hareket kuyruğunu beklemeden ayrı kanaldan gönderilir.
-   - **Otomatik yeniden bağlanma:** Kopmalarda `WCSessionDelegate` ve 2 saniyelik izleyici oturumu yeniden etkinleştirir.
-   - **RTT/2 gecikme ölçümü:** Saniyede bir ping/pong ile saat farkından bağımsız gerçek gecikme ölçülür.
+   - **Otomatik yeniden bağlanma:** Kopmalarda `WCSessionDelegate` ve periyodik izleyici oturumu yeniden etkinleştirir.
+   - **RTT/2 gecikme ölçümü:** Saniyede bir ping/pong ile tek yönlü gecikme tahmin edilir.
 
 4. **Canlı Tanılama Ekranı (iPhone -> "Tanılama")**
    - Bağlantı durumu
    - Sensör frekansı (Hz)
-   - Veri aktarım frekansı (Hz)
+   - Saat gönderim ve telefon alım hızları (Hz)
+   - Ortalama ve minimum FPS, kare süreleri, açılış, ana kuyruk gecikmeleri, CPU ve bellek
    - Ölçülebilen iletişim gecikmesi (son ve ortalama ms)
    - Canlı jiroskop değerleri (`X`, `Y`, `Z` rad/s)
    - Algılanan son ateş hareketi (kaynak, darbe şiddeti G, zaman, toplam sayı)
@@ -118,8 +125,8 @@ open DuckShot.xcodeproj
    - Alternatif olarak saat ekranındaki büyük kırmızı **ATEŞ ET** düğmesiyle dokunarak ateş etmeyi test edin.
 4. **Tanılama Metrikleri Doğrulaması:**
    - iPhone'da **Tanılama** ekranını açın ve şu değerleri gözlemleyin:
-     - Sensör frekansının ~60 Hz civarında olması
-     - Veri aktarım frekansının WatchConnectivity üzerinden akıcı ilerlemesi (tipik 20–50 Hz)
+     - Sensör frekansının seçili 60 veya 100 Hz hedefiyle karşılaştırılması
+     - Watch gönderim ve iPhone alım hızlarının ayrı ayrı kaydedilmesi
      - İletişim gecikmesi (ms) ve elenen eski paket sayısı
      - Canlı jiroskop `X / Y / Z` değerlerinin bilek hareketiyle değişmesi
 5. **Bağlantı Kopma / Yeniden Bağlanma Testi:**
@@ -133,9 +140,12 @@ Saf Swift çekirdek paketi (`DuckShotCore`) hem Mac'te hem Linux'ta doğrudan te
 
 ```bash
 swift test --package-path Packages/DuckShotCore
+swift test --package-path Packages/DuckShotCore -c release
 ```
 
 ---
+
+> Aşağıdaki bölümler eski sürümlere ait geliştirme notlarıdır. Güncel ölçüm tanımları ve doğrulama kapsamı [0.4.2 raporunda](docs/performans-0.4.2.md) yer alır.
 
 ## Alternatif Düşük Gecikmeli İletişim Yöntemleri Araştırması (v0.2 İçin)
 
@@ -244,14 +254,14 @@ WatchConnectivity (`sendMessageData`) kurulum gerektirmediği ve Apple Watch <->
 
 ## v0.4.1 – Kritik Performans Düzeltmesi
 
-### 1. v0.3.0 -> v0.4.0 Performans Karşılaştırması ve Tespit Edilen Kök Nedenler
-1. **Açılışta Ana İş Parçacığı Blokajı (1 FPS donmanın ana sebebi):**
-   - `ContentView`'daki `@State private var scene = { GameScene(...) }()` başlatıcısı `GameScene` içinde `CartoonAssetFactory.shared` (`init()`'te **25+ `@2x` CoreGraphics bitmap senkron çizimi**) ve `HapticFeedbackManager()` (`CHHapticEngine.start()` senkron IPC) çağırarak ana iş parçacığını yüzlerce ms bloke ediyordu.
+### 1. v0.3.0 ve v0.4.0 karşılaştırmasında incelenen olası maliyetler
+1. **Açılışta ana iş parçacığındaki işlemler**
+   - `ContentView`'daki `@State private var scene = { GameScene(...) }()` başlatıcısı `GameScene` içinde `CartoonAssetFactory.shared` (`init()`'te **25+ `@2x` CoreGraphics bitmap senkron çizimi**) ve `HapticFeedbackManager()` (`CHHapticEngine.start()` senkron IPC) çağrılarını ana iş parçacığında gerçekleştiriyordu.
 2. **`didChangeSize` ile Tekrar Eden Dev Bitmap Üretimi:**
    - `GameScene.didMove(to:)` ve 1 kare sonraki `didChangeSize(_:)` her çağrıldığında 1704×360 px tepe ve 1704×220 px çiçekli çimen bitmap'leri ana thread'de sıfırdan çizilip GPU'ya yükleniyordu.
 3. **SwiftUI `SpriteView` 5 Hz Yeniden Değerlendirmesi ve 2 sn Settings Spam:**
    - `ContentView` doğrudan `receiver.diagnostics`'ı gözlemlediği için her 200 ms'de bir `SpriteView` içeren tüm görünüm ağacı yeniden değerlendiriliyordu.
-   - `WatchSessionReceiver.reconnectTimer` zaten bağlıyken bile her 2 saniyede bir `sendSettingsToWatch(aimSettings)` göndererek WatchConnectivity kanalında periyodik takılma yaratıyordu.
+   - `WatchSessionReceiver.reconnectTimer` zaten bağlıyken bile her 2 saniyede bir `sendSettingsToWatch(aimSettings)` gönderiyordu.
 4. **Ateş Anında CoreHaptics Senkron Başlatma & Kare İçi Tahsisler:**
    - `HapticFeedbackManager` her atışta yeni `CHHapticPattern` + `makePlayer` + `try engine.start()` çalıştırıyordu.
    - `GameScene.syncDucks()` her karede yeni `Set<UUID>` heap tahsisi yapıyor ve `NSLock.lock()` render thread'ini bekletebiliyordu.
@@ -265,7 +275,7 @@ WatchConnectivity (`sendMessageData`) kurulum gerektirmediği ve Apple Watch <->
 - **Performans Tanılama & Instruments Hazırlığı (`PerformanceProfiler` + `DiagnosticsView`):** Açılış süresi (ms), FPS, ortalama/en kötü kare süresi (ms), canlı CPU (%) ve fiziksel bellek (`phys_footprint` MB) izleme + `OSSignposter` işaretleri (`AtlasPreload`, `SceneSetup`, `FireEvent`, `FrameDrop`) eklendi.
 
 ### 3. Debug vs Release Derleme Farkı ve Xcode Instruments Ölçüm Rehberi
-- **Debug (`-Onone`) vs Release (`-O`):** `Debug` derlemesinde Swift optimizasyonları kapalıdır, ekstra güvenlik/ARC/Metal doğrulama katmanları çalışır ve SpriteKit + 60–100 Hz sensör işleme yükü Release'e kıyasla 2–4x daha fazla CPU harcar. Gerçek 60 FPS doğrulaması **mutlaka Release veya Profile (`⌘I`)** derlemesiyle yapılmalıdır (`Tanılama` ekranı aktif derleme modunu canlı gösterir).
+- Debug ve Release derlemelerinin optimizasyonları farklıdır. Karşılaştırmalı ölçüm için aynı cihazda ve aynı yapılandırmada Release profilini kullanın.
 - **Xcode Instruments ile Gerçek Cihaz Ölçümü (iPhone 15 Pro):**
   1. Xcode'da hedef olarak bağlı **iPhone 15 Pro**'yu ve şema olarak **DuckShot**'ı seçin.
   2. Menüden **Product → Profile (`⌘I`)** seçin (`DuckShot.xcscheme` içinde `ProfileAction` doğrudan **Release** olarak yapılandırılmıştır).
@@ -274,7 +284,7 @@ WatchConnectivity (`sendMessageData`) kurulum gerektirmediği ve Apple Watch <->
 
 ---
 
-## Doğrulama Durumu (Şeffaf Rapor)
+## v0.4.1 doğrulama durumu
 
 - **Linux (Swift 6.4.3) üzerinde doğrulananlar:**
   - `DuckShotCore` paketi derlendi ve **23/23 birim testi** (yeni O(1) telemetri ve performans metrikleri dahil) başarıyla geçti.

@@ -1,0 +1,28 @@
+name: Duck Shot Apple build
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Packages/**'
+      - 'Sources/**'
+      - 'DuckShot.xcodeproj/**'
+      - '.github/workflows/apple-build.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: swift test --package-path Packages/DuckShotCore -c release
+      - name: Build iPhone and embedded Apple Watch app
+        run: |
+          xcodebuild -project DuckShot.xcodeproj -scheme DuckShot \
+            -configuration Release -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO build

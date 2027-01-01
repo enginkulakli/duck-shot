@@ -1,16 +1,9 @@
 import Foundation
 import CoreHaptics
 
-/// iPhone 15 Pro üzerinde Core Haptics ile düşük gecikmeli ve ana iş parçacığını
-/// bloke etmeyen isabet / ıskalama titreşim geri bildirimi yöneticisi (v0.4.1).
-///
-/// v0.4.0 -> v0.4.1 Performans Düzeltmesi:
-/// - `CHHapticEngine()` ve `engine.start()` açılışta arka plan kuyruğunda başlatılır (ana thread 0 ms).
-/// - `hitPlayer` ve `missPlayer` 1 kez ön-oluşturulur; her atışta `CHHapticPattern` / `makePlayer` /
-///   `engine.start()` tekrar çağrılmaz -> ateşleme anındaki mikro-takılmalar ortadan kalkar.
+/// Donanım sorgusu, motor ve oynatıcılar aynı seri kuyrukta hazırlanır.
 final class HapticFeedbackManager {
     private let queue = DispatchQueue(label: "com.duckshot.ios.haptics", qos: .userInitiated)
-    private let supportsHaptics: Bool
 
     private var engine: CHHapticEngine?
     private var hitPlayer: CHHapticPatternPlayer?
@@ -18,16 +11,15 @@ final class HapticFeedbackManager {
     private var isEngineRunning: Bool = false
 
     init() {
-        supportsHaptics = CHHapticEngine.capabilitiesForHardware().supportsHaptics
-        if supportsHaptics {
-            queue.async { [weak self] in
+        queue.async { [weak self] in
+            PerformanceProfiler.shared.measureStartup("HapticsSetup") {
+                guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
                 self?.prepareEngineOnQueue()
             }
         }
     }
 
     private func prepareEngineOnQueue() {
-        guard supportsHaptics else { return }
         do {
             let newEngine = try CHHapticEngine()
             newEngine.isAutoShutdownEnabled = false
@@ -81,7 +73,6 @@ final class HapticFeedbackManager {
 
     /// Ördek vurulduğunda önceden hazırlanmış player ile anında darbe geri bildirimi verir.
     func playHit() {
-        guard supportsHaptics else { return }
         queue.async { [weak self] in
             guard let self else { return }
             if !self.isEngineRunning {
@@ -93,7 +84,6 @@ final class HapticFeedbackManager {
 
     /// Iskalandığında önceden hazırlanmış player ile yumuşak geri bildirim verir.
     func playMiss() {
-        guard supportsHaptics else { return }
         queue.async { [weak self] in
             guard let self else { return }
             if !self.isEngineRunning {

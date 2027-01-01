@@ -111,9 +111,11 @@ public struct GameEngine: Sendable {
         }
 
         // Ördekleri hareket ettir.
+        var flyingCount = 0
         for index in ducks.indices {
             switch ducks[index].state {
             case .flying:
+                flyingCount += 1
                 ducks[index].position.x += ducks[index].velocityX * clampedDT
                 ducks[index].position.y += ducks[index].velocityY * clampedDT
 
@@ -146,7 +148,6 @@ public struct GameEngine: Sendable {
         ducks.removeAll { $0.state == .falling && $0.position.y < grassLineY - 0.12 }
 
         // Yeni ördek doğurma zamanlayıcısı.
-        let flyingCount = ducks.filter { $0.state == .flying }.count
         if flyingCount < maxActiveDucks {
             spawnCooldown -= clampedDT
             if spawnCooldown <= 0 {

@@ -1,7 +1,7 @@
 import SpriteKit
 import UIKit
 
-/// Önceden yüklenmiş ve GPU'da önbelleğe alınmış tüm çizgi film dokuları.
+/// Birlikte yüklenen çizgi film dokuları.
 struct CartoonAssetBundle {
     let loadedFromAtlas: Bool
     let skyTexture: SKTexture
@@ -22,89 +22,51 @@ struct CartoonAssetBundle {
     let missRingTexture: SKTexture
 }
 
-/// Önceden derlenmiş Xcode `CartoonSprites.spriteatlas` Texture Atlas'ını asenkron olarak
-/// ön yükleyen ve önbelleğe alan varlık yöneticisi (v0.4.1).
-///
-/// v0.4.0 -> v0.4.1 Kritik Performans Düzeltmesi:
-/// - v0.4.0'da `init()` içinde 25+ adet CoreGraphics bitmap ana iş parçacığında senkron çiziliyor
-///   ve her `didChangeSize` olayında dev tepe/çimen bitmapleri tekrar çiziliyordu (açılışta 1 FPS).
-/// - v0.4.1'de tüm 30 çizgi film varlığı derleme zamanında paketlenen `CartoonSprites.spriteatlas`
-///   içinden `SKTextureAtlas.preload` ile **asenkron** yüklenir ve tek seferde önbelleğe alınır.
-/// - Çalışma anında hiçbir bitmap tekrar oluşturulmaz ve ana iş parçacığı asla bloke edilmez.
+/// Önbelleğe ve bekleyen isteklere yalnızca ana kuyruk erişir.
+/// Atlasın yüklenmesini SpriteKit yönetir, sahne sonuç hazır olana dek beklemez.
+@MainActor
 final class CartoonAssetFactory {
     static let shared = CartoonAssetFactory()
 
-    private let lock = NSLock()
     private var cachedBundle: CartoonAssetBundle?
-    private var isLoading = false
     private var pendingCompletions: [(CartoonAssetBundle) -> Void] = []
 
     private init() {}
 
-    /// Önbellekte hazır varsa anında döndürür; yoksa nil döner (ana thread'i bloke etmez).
-    var readyBundle: CartoonAssetBundle? {
-        lock.lock()
-        defer { lock.unlock() }
-        return cachedBundle
-    }
-
-    /// Texture Atlas'ı asenkron ön yükler ve tamamlandığında ana iş parçacığında bildirir.
     func preloadAsync(completion: @escaping (CartoonAssetBundle) -> Void) {
-        lock.lock()
-        if let cached = cachedBundle {
-            lock.unlock()
-            DispatchQueue.main.async { completion(cached) }
+        if let cachedBundle {
+            completion(cachedBundle)
             return
         }
         pendingCompletions.append(completion)
-        if isLoading {
-            lock.unlock()
-            return
-        }
-        isLoading = true
-        lock.unlock()
+        guard pendingCompletions.count == 1 else { return }
 
         let signpost = PerformanceProfiler.shared.beginAtlasPreload()
-
-        // Atlas kontrolü ve ön yükleme arka planda başlatılır.
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let atlas = SKTextureAtlas(named: "CartoonSprites")
-            let hasAtlasAssets = !atlas.textureNames.isEmpty
-
-            if hasAtlasAssets {
-                atlas.preload { [weak self] in
-                    let bundle = Self.buildBundle(from: atlas)
-                    PerformanceProfiler.shared.endAtlasPreload(signpost, fromAtlas: true)
-                    self?.finishLoading(bundle: bundle)
-                }
+        SKTextureAtlas.preloadTextureAtlasesNamed(["CartoonSprites"]) { error, atlases in
+            if error == nil, let atlas = atlases.first, !atlas.textureNames.isEmpty {
+                let bundle = Self.buildBundle(from: atlas)
+                PerformanceProfiler.shared.endAtlasPreload(signpost, fromAtlas: true)
+                DispatchQueue.main.async { self.finishLoading(bundle) }
             } else {
-                // Yedek güvenlik ağı (yalnızca atlas bulunamazsa arka planda 1 kez hafif doku üretir).
-                let fallback = Self.buildLightweightFallbackBundle()
-                let allTextures = Self.collectTextures(from: fallback)
-                SKTexture.preload(allTextures) { [weak self] in
-                    PerformanceProfiler.shared.endAtlasPreload(signpost, fromAtlas: false)
-                    self?.finishLoading(bundle: fallback)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let fallback = Self.buildLightweightFallbackBundle()
+                    SKTexture.preload(Self.collectTextures(from: fallback)) {
+                        PerformanceProfiler.shared.endAtlasPreload(signpost, fromAtlas: false)
+                        DispatchQueue.main.async { self.finishLoading(fallback) }
+                    }
                 }
             }
         }
     }
 
-    private func finishLoading(bundle: CartoonAssetBundle) {
-        lock.lock()
+    private func finishLoading(_ bundle: CartoonAssetBundle) {
         cachedBundle = bundle
-        isLoading = false
         let callbacks = pendingCompletions
         pendingCompletions.removeAll()
-        lock.unlock()
-
-        DispatchQueue.main.async {
-            for cb in callbacks {
-                cb(bundle)
-            }
-        }
+        for callback in callbacks { callback(bundle) }
     }
 
-    private static func buildBundle(from atlas: SKTextureAtlas) -> CartoonAssetBundle {
+    private nonisolated static func buildBundle(from atlas: SKTextureAtlas) -> CartoonAssetBundle {
         func tex(_ name: String) -> SKTexture {
             let t = atlas.textureNamed(name)
             t.filteringMode = .linear
@@ -139,7 +101,7 @@ final class CartoonAssetFactory {
         )
     }
 
-    private static func collectTextures(from b: CartoonAssetBundle) -> [SKTexture] {
+    private nonisolated static func collectTextures(from b: CartoonAssetBundle) -> [SKTexture] {
         var list: [SKTexture] = [
             b.skyTexture, b.sunTexture, b.hillsTexture, b.grassTexture,
             b.pineTreeTexture, b.oakTreeTexture, b.foxMascotTexture,
@@ -155,7 +117,7 @@ final class CartoonAssetFactory {
     }
 
     /// Yalnızca `.spriteatlas` eksikse arka plan thread'inde çalışan hafif yedek üretici.
-    private static func buildLightweightFallbackBundle() -> CartoonAssetBundle {
+    private nonisolated static func buildLightweightFallbackBundle() -> CartoonAssetBundle {
         func solid(_ color: UIColor, size: CGSize, circle: Bool = false) -> SKTexture {
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1.0
