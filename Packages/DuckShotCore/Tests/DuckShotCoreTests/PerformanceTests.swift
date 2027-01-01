@@ -50,7 +50,19 @@ final class PerformanceTests: XCTestCase {
         XCTAssertEqual(frames.intervals, 3)
         XCTAssertEqual(frames.fps, 3)
         XCTAssertEqual(frames.worstFrameMs, 625)
+        XCTAssertEqual(frames.frameTimesMs, [250, 125, 625])
         XCTAssertEqual(frames.meanFrameMs, 1000 / 3.0, accuracy: 0.00001)
+    }
+
+    func testRawFrameSamplesAreBoundedWithoutClippingTheSummary() throws {
+        var meter = FrameMeter()
+        for i in 0..<256 { XCTAssertNil(meter.record(at: Double(i) / 256)) }
+        let frames = try XCTUnwrap(meter.record(at: 1))
+        XCTAssertEqual(frames.intervals, 256)
+        XCTAssertEqual(frames.frameTimesMs.count, 128)
+        XCTAssertEqual(frames.fps, 256)
+        let encoded = try JSONEncoder().encode(frames)
+        XCTAssertEqual(try JSONDecoder().decode(FrameMetrics.self, from: encoded), frames)
     }
 
     func testIndependentOptionsAndNextLaunchSettings() throws {
