@@ -6,6 +6,8 @@ struct WatchContentView: View {
     @ObservedObject var controller: MotionController
     @ObservedObject var sender: WatchSessionSender
     @State private var showCalibrationSheet = false
+    @State private var showPerformanceSheet = false
+    private let options = PerformanceOptions.current
 
     var body: some View {
         Group {
@@ -17,7 +19,7 @@ struct WatchContentView: View {
                         .frame(width: 12, height: 12)
                     Text("Duck Shot Aktif")
                         .font(.headline)
-                    Text(sender.connectionStatus.displayNameTR)
+                    Text(connectionLabel)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text("Bileği kaldırın veya ekrana dokunun")
@@ -32,6 +34,9 @@ struct WatchContentView: View {
         }
         .sheet(isPresented: $showCalibrationSheet) {
             PinchCalibrationWatchView(controller: controller)
+        }
+        .sheet(isPresented: $showPerformanceSheet) {
+            PerformanceSettingsView()
         }
         .onAppear {
             controller.start()
@@ -49,13 +54,15 @@ struct WatchContentView: View {
                     Circle()
                         .fill(statusColor)
                         .frame(width: 8, height: 8)
-                    Text(sender.connectionStatus.displayNameTR)
+                    Text(connectionLabel)
                         .font(.caption2)
                         .lineLimit(1)
                     Spacer()
-                    Text(String(format: "%.0f Hz", controller.sensorFrequencyHz))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    if options.ui, options.diagnostics, options.sensors {
+                        Text(String(format: "%.0f Hz", controller.sensorFrequencyHz))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 // Dokunarak Ateş Etme düğmesi (korunan manuel seçenek + AssistiveTouch uyumlu)
@@ -86,15 +93,18 @@ struct WatchContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.blue)
+                .disabled(!options.sensors)
 
                 // Parmak birleştirme ve ateş titreşimi ayarları
                 Toggle("Parmak Ateşi", isOn: $controller.pinchEnabled)
                     .font(.caption)
+                    .disabled(!options.sensors)
 
                 Toggle("Ateş Titreşimi", isOn: $controller.hapticOnFireEnabled)
                     .font(.caption)
+                    .disabled(!options.haptics)
 
-                if controller.pinchEnabled {
+                if options.sensors, controller.pinchEnabled {
                     Picker("Eşik", selection: $controller.pinchThresholdLevel) {
                         ForEach(MotionController.PinchThresholdLevel.allCases) { level in
                             Text(level.rawValue).tag(level)
@@ -112,6 +122,7 @@ struct WatchContentView: View {
                 }
                 .pickerStyle(.navigationLink)
                 .font(.caption)
+                .disabled(!options.sensors)
 
                 // Otomatik 20-tekrarlı Parmak Kalibrasyon Modu
                 Button {
@@ -123,6 +134,7 @@ struct WatchContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.purple)
+                .disabled(!options.sensors)
 
                 // Ham sensör CSV kayıt düğmesi
                 Button {
@@ -137,12 +149,15 @@ struct WatchContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(controller.isRecordingCSV ? .orange : .green)
+                .disabled(!options.sensors || !options.diagnostics)
 
                 // Son ateş, kayıt ve gecikme özeti
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(controller.lastFireLabel)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    if options.ui {
+                        Text(controller.lastFireLabel)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                     if controller.activeCalibrationProfile != nil {
                         Text("Kalibrasyon profili kayıtlı")
                             .font(.caption2)
@@ -165,12 +180,22 @@ struct WatchContentView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 2)
+
+                Button("Performans testi") { showPerformanceSheet = true }
+                    .font(.caption)
             }
             .padding(.horizontal, 6)
         }
     }
 
+    private var connectionLabel: String {
+        if !options.watch { return "Bağlantı kapalı" }
+        if !options.ui { return "Canlı arayüz kapalı" }
+        return sender.connectionStatus.displayNameTR
+    }
+
     private var statusColor: Color {
+        guard options.ui, options.watch else { return .gray }
         switch sender.connectionStatus {
         case .connected: return .green
         case .reconnecting: return .orange

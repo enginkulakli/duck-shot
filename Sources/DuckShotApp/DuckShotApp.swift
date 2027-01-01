@@ -15,6 +15,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 struct DuckShotApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
+    init() {
+        PerformanceProfiler.shared.start()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()

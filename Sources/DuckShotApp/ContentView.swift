@@ -3,31 +3,28 @@ import SpriteKit
 import UIKit
 import DuckShotCore
 
-/// `GameScene` örneğini uygulama ömrü boyunca kesin olarak tek bir kez oluşturan tutucu.
-/// SwiftUI `@State` varsayılan başlatıcısının aksine görünüm yeniden yapılandırmalarında
-/// sahneyi asla ikinci kez oluşturmaz.
+/// Tek sahne sahibi. HUD ve alıcı değişiklikleri kök görünümü geçersiz kılmaz.
+@MainActor
 final class GameSceneHolder: ObservableObject {
     let scene: GameScene
-    private var isWired = false
+    let receiver: WatchSessionReceiver
+    let hudState = GameHUDState()
 
     init() {
-        let s = GameScene(size: CGSize(width: 852, height: 393))
-        s.scaleMode = .resizeFill
-        self.scene = s
+        let profiler = PerformanceProfiler.shared
+        scene = profiler.measureStartup("SceneInit") {
+            GameScene(size: CGSize(width: 852, height: 393))
+        }
+        scene.scaleMode = .resizeFill
+        receiver = profiler.measureStartup("ReceiverInit") { WatchSessionReceiver() }
+        wire()
+        receiver.start()
     }
 
-    func wireOnce(
-        receiver: WatchSessionReceiver,
-        hudState: GameHUDState
-    ) {
-        guard !isWired else { return }
-        isWired = true
-
+    private func wire() {
         scene.onHUDUpdate = { [weak hudState] newScore, newHits, newMisses in
             DispatchQueue.main.async {
-                hudState?.score = newScore
-                hudState?.hits = newHits
-                hudState?.misses = newMisses
+                hudState?.setScore(newScore, hits: newHits, misses: newMisses)
             }
         }
 
@@ -35,8 +32,8 @@ final class GameSceneHolder: ObservableObject {
             receiver?.recordLocalPhoneFire(at: point)
         }
 
-        scene.onFrameMetricsUpdate = { [weak receiver] fps, frameMs, worstMs in
-            receiver?.recordFrameMetrics(fps: fps, frameTimeMs: frameMs, worstFrameTimeMs: worstMs)
+        scene.onFrameMetrics = { [weak receiver] frames in
+            receiver?.recordFrameMetrics(frames)
         }
 
         scene.onStartupCompleted = { [weak receiver] startupMs, fromAtlas in
@@ -64,9 +61,15 @@ final class GameSceneHolder: ObservableObject {
 
 /// Skor ve toast durumunu `SpriteView`'dan tamamen izole eden HUD durumu.
 final class GameHUDState: ObservableObject {
-    @Published var score: Int = 0
-    @Published var hits: Int = 0
-    @Published var misses: Int = 0
+    @Published private var totals = (score: 0, hits: 0, misses: 0)
+    var score: Int { totals.score }
+    var hits: Int { totals.hits }
+    var misses: Int { totals.misses }
+
+    func setScore(_ score: Int, hits: Int, misses: Int) {
+        if totals != (score, hits, misses) { totals = (score, hits, misses) }
+    }
+
     @Published var calibrationToast: Bool = false
 
     var accuracyText: String {
@@ -78,11 +81,11 @@ final class GameHUDState: ObservableObject {
 
     func showCalibrationToast() {
         DispatchQueue.main.async { [weak self] in
-            withAnimation {
+            withAnimation(PerformanceOptions.current.effects ? .default : nil) {
                 self?.calibrationToast = true
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                withAnimation {
+                withAnimation(PerformanceOptions.current.effects ? .default : nil) {
                     self?.calibrationToast = false
                 }
             }
@@ -90,8 +93,7 @@ final class GameHUDState: ObservableObject {
     }
 }
 
-/// `SpriteView`'ı telemetri ve HUD güncellemelerinden tamamen izole eden alt görünüm.
-/// `receiver.diagnostics` veya skor değiştiğinde bu görünüm ASLA yeniden değerlendirilmez.
+/// SpriteKit tuvali yalnızca sahne kimliği değiştiğinde yenilenir.
 private struct GameCanvasView: View, Equatable {
     let scene: GameScene
 
@@ -105,35 +107,45 @@ private struct GameCanvasView: View, Equatable {
     }
 }
 
+@MainActor
 struct ContentView: View {
     @StateObject private var sceneHolder = GameSceneHolder()
-    @StateObject private var receiver = WatchSessionReceiver()
-    @StateObject private var hudState = GameHUDState()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showDiagnostics = false
 
     var body: some View {
-        ZStack {
-            // İzole SpriteKit tuvali: HUD / telemetri yayınlarından etkilenmez.
+        ZStack(alignment: .topTrailing) {
             GameCanvasView(scene: sceneHolder.scene)
                 .equatable()
 
-            // Yalnızca HUD bileşeni telemetri/skor değişikliklerini dinler.
-            HUDOverlayView(
-                receiver: receiver,
-                hudState: hudState,
-                onResetGame: { sceneHolder.scene.resetGame() },
-                onSettingsChanged: { newSettings in
-                    sceneHolder.scene.updateAimAssist(
-                        enabled: newSettings.aimAssistEnabled,
-                        strength: newSettings.aimAssistStrength
-                    )
-                }
-            )
+            if PerformanceOptions.current.ui {
+                HUDOverlayView(
+                    receiver: sceneHolder.receiver,
+                    hudState: sceneHolder.hudState,
+                    onResetGame: { sceneHolder.scene.resetGame() },
+                    onSettingsChanged: { newSettings in
+                        sceneHolder.scene.updateAimAssist(
+                            enabled: newSettings.aimAssistEnabled,
+                            strength: newSettings.aimAssistStrength
+                        )
+                    }
+                )
+            } else {
+                // Yayın dinlemeden dışa aktarma ve sonraki koşunun ayarlarına erişim.
+                Button("Performans testi") { showDiagnostics = true }
+                    .buttonStyle(.borderedProminent)
+                    .padding()
+                    .sheet(isPresented: $showDiagnostics) {
+                        DiagnosticsView(receiver: sceneHolder.receiver)
+                    }
+            }
         }
         .statusBarHidden(true)
         .onAppear {
+            PerformanceProfiler.shared.markStartup("ContentAppear")
             UIApplication.shared.isIdleTimerDisabled = true
-            sceneHolder.wireOnce(receiver: receiver, hudState: hudState)
         }
+        .onChange(of: scenePhase) { _, _ in sceneHolder.scene.resetFrameClock() }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -166,7 +178,7 @@ private struct HUDOverlayView: View {
                     Circle()
                         .fill(connectionColor)
                         .frame(width: 9, height: 9)
-                    Text(receiver.diagnostics.connectionStatus.displayNameTR)
+                    Text(PerformanceOptions.current.watch ? receiver.diagnostics.connectionStatus.displayNameTR : "Saat kapalı")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.white)
                     if receiver.diagnostics.latencyMs > 0 {
@@ -203,7 +215,7 @@ private struct HUDOverlayView: View {
                     Button {
                         showDiagnostics = true
                     } label: {
-                        Label("Tanılama", systemImage: "waveform.path.ecg")
+                        Label(PerformanceOptions.current.diagnostics ? "Tanılama" : "Test", systemImage: "waveform.path.ecg")
                             .font(.caption.weight(.bold))
                     }
                     .buttonStyle(.borderedProminent)
@@ -221,6 +233,8 @@ private struct HUDOverlayView: View {
             }
             .padding(.horizontal, 16)
             .padding(.top, 10)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
 
             if hudState.calibrationToast {
                 Text("Nişangâh Merkezlendi")
@@ -234,41 +248,43 @@ private struct HUDOverlayView: View {
 
             Spacer()
 
-            HStack {
-                Button {
-                    receiver.markFalseFire()
-                } label: {
-                    Label(
-                        "Yanlış Ateşleme (\(receiver.diagnostics.falseFireCount))",
-                        systemImage: "exclamationmark.triangle.fill"
+            if PerformanceOptions.current.diagnostics {
+                HStack {
+                    Button {
+                        receiver.markFalseFire()
+                    } label: {
+                        Label(
+                            "Yanlış Ateşleme (\(receiver.diagnostics.falseFireCount))",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.orange.opacity(0.82), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Text(
+                        String(
+                            format: "%.1f FPS (%.1f ms) • Saat %.0f Hz • Alım %.0f Hz",
+                            receiver.diagnostics.fps,
+                            receiver.diagnostics.frameTimeMs,
+                            receiver.diagnostics.sensorFrequencyHz,
+                            receiver.diagnostics.transmissionFrequencyHz
+                        )
                     )
-                    .font(.caption2.weight(.bold))
+                    .font(.caption2.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color.orange.opacity(0.82), in: Capsule())
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(hudPillBackground)
                 }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Text(
-                    String(
-                        format: "%.0f FPS (%.1f ms) • Saat: %.0f Hz • Aktarım: %.0f Hz",
-                        receiver.diagnostics.fps,
-                        receiver.diagnostics.frameTimeMs,
-                        receiver.diagnostics.sensorFrequencyHz,
-                        receiver.diagnostics.transmissionFrequencyHz
-                    )
-                )
-                .font(.caption2.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(hudPillBackground)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 10)
         }
         .onChange(of: receiver.aimSettings) { _, newSettings in
             onSettingsChanged(newSettings)

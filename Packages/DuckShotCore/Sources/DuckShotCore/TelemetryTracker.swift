@@ -4,73 +4,97 @@ import Foundation
 /// performans metrikleri (FPS, kare süresi, açılış süresi, CPU, bellek) ve
 /// kullanıcı işaretlemeli yanlış ateşleme sayacını takip eder.
 public struct TelemetryTracker: Sendable {
-    /// Paket gecikmesi için maksimum kabul edilebilir yaş (saniye).
+    /// Bağlantıda gözlenen taban gecikmesine ek olarak kabul edilen süre (saniye).
     public var maxPacketAgeSeconds: Double
 
-    private var receivedTimestamps: [Double] = []
-    private var receivedHeadIndex: Int = 0
+    private var receiveMeter = FrequencyMeter()
+    private var lastWatchReport: Double?
     private var latencySamplesMs: [Double] = []
-    private var lastAcceptedMotionSequence: UInt64 = 0
+    private var lastMotion: (sequence: UInt64, sent: Double)?
+    private var transitFloor: Double?
+    private var excessDelayStart: Double?
 
     public private(set) var snapshot: DiagnosticsSnapshot = .empty
 
     public init(maxPacketAgeSeconds: Double = 0.25) {
         self.maxPacketAgeSeconds = maxPacketAgeSeconds
-        self.receivedTimestamps.reserveCapacity(128)
     }
 
     public mutating func setConnectionStatus(_ status: ConnectionStatus) {
         snapshot.connectionStatus = status
+        if status != .connected {
+            lastMotion = nil
+            transitFloor = nil
+            excessDelayStart = nil
+            latencySamplesMs.removeAll(keepingCapacity: true)
+            snapshot.averageLatencyMs = 0
+            lastWatchReport = nil
+            receiveMeter.reset()
+            snapshot.watchSendHz = nil
+            snapshot.watchOptions = nil
+            snapshot.transmissionFrequencyHz = 0
+            snapshot.sensorFrequencyHz = 0
+            snapshot.latencyMs = 0
+        }
     }
 
-    /// Hareket paketini doğrular. Eski sıra numaralı veya zaman aşımına uğramış
-    /// hareket paketlerini reddederek kuyruk birikmesinin etkisini sıfırlar.
-    public mutating func recordIncomingPacket(_ packet: WatchPacket, receivedAt now: Double) -> Bool {
-        // O(1) amortize kayan pencere (sürekli dizi kaydırma / heap kopyalama yapmaz).
-        receivedTimestamps.append(now)
-        let cutoff = now - 1.0
-        while receivedHeadIndex < receivedTimestamps.count && receivedTimestamps[receivedHeadIndex] < cutoff {
-            receivedHeadIndex += 1
-        }
-        if receivedHeadIndex > 64 && receivedHeadIndex * 2 >= receivedTimestamps.count {
-            receivedTimestamps.removeFirst(receivedHeadIndex)
-            receivedHeadIndex = 0
-        }
-        snapshot.transmissionFrequencyHz = Double(receivedTimestamps.count - receivedHeadIndex)
+    public mutating func recordWatchReport(sendHz: Double, options: PerformanceOptions?, at now: Double) {
+        guard sendHz.isFinite, sendHz >= 0 else { return }
+        lastWatchReport = now
+        snapshot.watchSendHz = sendHz
+        snapshot.watchOptions = options
+    }
 
+    public mutating func refreshRates(at now: Double) {
+        snapshot.transmissionFrequencyHz = receiveMeter.frequency(at: now)
+        if snapshot.transmissionFrequencyHz == 0 { snapshot.sensorFrequencyHz = 0 }
+        if let lastWatchReport, now - lastWatchReport >= 3 {
+            snapshot.watchSendHz = nil
+            snapshot.watchOptions = nil
+        }
+    }
+
+    /// Doğrulama tanılama kapalıyken de uygulanır. Frekans, elemeden önceki gerçek alımdır.
+    public mutating func recordIncomingPacket(
+        _ packet: WatchPacket, receivedAt now: Double, monotonicTime: Double? = nil,
+        diagnostics: Bool = true
+    ) -> Bool {
+        if diagnostics {
+            snapshot.transmissionFrequencyHz = receiveMeter.recordSample(at: monotonicTime ?? now)
+        }
+        if packet.kind == .motion {
+            // İki cihazın saatleri eşzamanlı olmak zorunda değil. Mutlak tarih farkı
+            // yerine aynı bağlantıdaki en düşük farkın üzerindeki fazlalığı ölç.
+            let arrival = monotonicTime ?? now
+            let transit = arrival - packet.sentTimestamp
+            guard transit.isFinite, now.isFinite else { return false }
+            if let lastMotion, packet.sequence <= lastMotion.sequence,
+               packet.sentTimestamp - lastMotion.sent < 1 {
+                if diagnostics { snapshot.droppedStalePackets += 1 }
+                return false
+            }
+            if let floor = transitFloor, transit - floor > maxPacketAgeSeconds {
+                // Kalıcı gecikme veya saat düzeltmesi nişangâhı süresiz dondurmasın.
+                let start = excessDelayStart ?? arrival
+                excessDelayStart = start
+                if arrival - start < 1 {
+                    if diagnostics { snapshot.droppedStalePackets += 1 }
+                    return false
+                }
+                transitFloor = nil
+            }
+            transitFloor = min(transitFloor ?? transit, transit)
+            excessDelayStart = nil
+            lastMotion = (packet.sequence, packet.sentTimestamp)
+        }
+        guard diagnostics else { return true }
         if packet.sensorFrequencyHz > 0 {
             snapshot.sensorFrequencyHz = packet.sensorFrequencyHz
         }
-        if let procMs = packet.sensorProcessingMs {
-            snapshot.sensorProcessingMs = procMs
-        }
-        if let gyro = packet.gyro {
-            snapshot.latestGyro = gyro
-        }
-
-        switch packet.kind {
-        case .motion:
-            if packet.sequence <= lastAcceptedMotionSequence && lastAcceptedMotionSequence != 0 {
-                snapshot.droppedStalePackets += 1
-                return false
-            }
-            let age = now - packet.sentTimestamp
-            if age > maxPacketAgeSeconds && age < 10.0 {
-                snapshot.droppedStalePackets += 1
-                return false
-            }
-            lastAcceptedMotionSequence = packet.sequence
-            return true
-
-        case .fire:
-            if let event = packet.fireEvent {
-                recordFireEvent(event)
-            }
-            return true
-
-        case .calibrate, .ping:
-            return true
-        }
+        if let procMs = packet.sensorProcessingMs { snapshot.sensorProcessingMs = procMs }
+        if let gyro = packet.gyro { snapshot.latestGyro = gyro }
+        if packet.kind == .fire, let event = packet.fireEvent { recordFireEvent(event) }
+        return true
     }
 
     /// Gidiş-dönüş (RTT) ölçümünden tek yönlü tahmini gecikmeyi (ms) kaydeder.
@@ -100,6 +124,17 @@ public struct TelemetryTracker: Sendable {
         if worstFrameTimeMs > 0 {
             snapshot.worstFrameTimeMs = worstFrameTimeMs
         }
+    }
+
+    /// FPS pencerelerini süreye göre ağırlıklandır. Minimum, en düşük pencere FPS değeridir.
+    public mutating func recordFrames(_ frames: FrameMetrics) {
+        recordFPS(frames.fps, frameTimeMs: frames.meanFrameMs, worstFrameTimeMs: frames.worstFrameMs)
+        snapshot.measuredIntervals += frames.intervals
+        snapshot.measuredSeconds += frames.durationSeconds
+        snapshot.averageFPS = Double(snapshot.measuredIntervals) / snapshot.measuredSeconds
+        snapshot.minimumFPS = snapshot.minimumFPS == 0 ? frames.fps : min(snapshot.minimumFPS, frames.fps)
+        snapshot.averageFrameMs = 1000 / snapshot.averageFPS
+        snapshot.longestFrameMs = max(snapshot.longestFrameMs, frames.worstFrameMs)
     }
 
     /// Uygulama açılış süresi, doku atlası ve derleme konfigürasyonunu kaydeder.
@@ -133,7 +168,15 @@ public struct TelemetryTracker: Sendable {
         latencySamplesMs.removeAll()
         snapshot.latencyMs = 0
         snapshot.averageLatencyMs = 0
+        snapshot.fps = 0
+        snapshot.frameTimeMs = 0
         snapshot.worstFrameTimeMs = 0
+        snapshot.measuredIntervals = 0
+        snapshot.measuredSeconds = 0
+        snapshot.averageFPS = 0
+        snapshot.minimumFPS = 0
+        snapshot.averageFrameMs = 0
+        snapshot.longestFrameMs = 0
     }
 }
 
@@ -151,8 +194,13 @@ public struct FrequencyMeter: Sendable {
     @discardableResult
     public mutating func recordSample(at timestamp: Double) -> Double {
         timestamps.append(timestamp)
+        return frequency(at: timestamp)
+    }
+
+    /// (şimdi - pencere, şimdi] aralığı. Yeni örnek gelmediğinde de sıfıra iner.
+    public mutating func frequency(at timestamp: Double) -> Double {
         let cutoff = timestamp - windowSeconds
-        while headIndex < timestamps.count && timestamps[headIndex] < cutoff {
+        while headIndex < timestamps.count && timestamps[headIndex] <= cutoff {
             headIndex += 1
         }
         if headIndex > 64 && headIndex * 2 >= timestamps.count {
